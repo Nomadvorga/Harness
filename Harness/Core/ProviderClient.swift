@@ -1,0 +1,400 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// Non-streaming adapters for the four supported wire protocols.
+public struct ProviderClient: Sendable {
+    let session: URLSession
+
+    public init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    public func complete(provider: ProviderConfig, apiKey: String, messages: [ChatMessage], tools: [ToolDefinition]) async throws -> ModelResponse {
+        let request = try completionRequest(provider: provider, apiKey: apiKey, messages: messages, tools: tools)
+        let data = try await perform(request, apiKey: apiKey)
+        return try decodeResponse(data, kind: provider.kind)
+    }
+
+    public func models(provider: ProviderConfig, apiKey: String) async throws -> [String] {
+        var identifiers: [String] = []
+        var after: String?
+        var cursors = Set<String>()
+        // Anthropic paginates; OpenAI's models and Ollama's tags return a complete list.
+        for _ in 0..<100 {
+            var url = try endpoint(provider: provider, listingModels: true)
+            if provider.kind == .anthropic {
+                guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                    throw ProviderClientError.invalidConfiguration("Invalid model listing URL.")
+                }
+                var query = components.queryItems ?? []
+                query.append(URLQueryItem(name: "limit", value: "100"))
+                if let after = after { query.append(URLQueryItem(name: "after_id", value: after)) }
+                components.queryItems = query
+                guard let paginatedURL = components.url else {
+                    throw ProviderClientError.invalidConfiguration("Invalid model listing URL.")
+                }
+                url = paginatedURL
+            }
+            let request = try makeRequest(url: url, provider: provider, apiKey: apiKey, body: nil)
+            let data = try await perform(request, apiKey: apiKey)
+            let root = try object(data)
+            let key = provider.kind == .ollama ? "models" : "data"
+            guard let entries = root[key] as? [[String: Any]] else {
+                throw ProviderClientError.invalidResponse("The model list is missing its \(key) array.")
+            }
+            for entry in entries {
+                let identifier = provider.kind == .ollama ? (entry["name"] as? String ?? entry["model"] as? String) : entry["id"] as? String
+                if let identifier = identifier, !identifier.isEmpty { identifiers.append(identifier) }
+            }
+            if provider.kind != .anthropic || root["has_more"] as? Bool != true {
+                return Array(Set(identifiers)).sorted()
+            }
+            guard let cursor = root["last_id"] as? String, !cursor.isEmpty, cursors.insert(cursor).inserted else {
+                throw ProviderClientError.invalidResponse("The model list returned an invalid pagination cursor.")
+            }
+            after = cursor
+        }
+        throw ProviderClientError.invalidResponse("The model list exceeded the pagination limit.")
+    }
+
+    // Internal helpers also make request construction and decoding testable without live credentials.
+    func completionRequest(provider: ProviderConfig, apiKey: String, messages: [ChatMessage], tools: [ToolDefinition]) throws -> URLRequest {
+        guard !provider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ProviderClientError.invalidConfiguration("Choose a model before sending a message.")
+        }
+        var body: [String: Any] = ["model": provider.model, "stream": false]
+        switch provider.kind {
+        case .openAIChat:
+            body["messages"] = try messages.map { message -> [String: Any] in
+                var item: [String: Any] = ["role": message.role.rawValue, "content": message.content]
+                if message.role == .tool { item["tool_call_id"] = try requiredToolID(message) }
+                if message.role == .assistant, !message.toolCalls.isEmpty {
+                    if message.content.isEmpty { item["content"] = NSNull() }
+                    item["tool_calls"] = message.toolCalls.map { call in
+                        ["id": call.id, "type": "function", "function": ["name": call.name, "arguments": call.arguments]] as [String: Any]
+                    }
+                }
+                return item
+            }
+            if !tools.isEmpty {
+                body["tools"] = tools.map { ["type": "function", "function": functionDefinition($0)] as [String: Any] }
+            }
+            if supportsOpenAIReasoning(provider.model), !provider.reasoningEffort.isEmpty {
+                body["reasoning_effort"] = provider.reasoningEffort
+            }
+        case .openAIResponses:
+            var input: [[String: Any]] = []
+            for message in messages {
+                if message.role == .tool {
+                    input.append(["type": "function_call_output", "call_id": try requiredToolID(message), "output": message.content])
+                } else {
+                    if !message.content.isEmpty || message.toolCalls.isEmpty {
+                        input.append(["role": message.role.rawValue, "content": message.content])
+                    }
+                    for call in message.toolCalls {
+                        input.append(["type": "function_call", "call_id": call.id, "name": call.name, "arguments": call.arguments])
+                    }
+                }
+            }
+            body["input"] = input
+            body["store"] = false
+            if !tools.isEmpty {
+                body["tools"] = tools.map { tool -> [String: Any] in
+                    var definition = functionDefinition(tool)
+                    definition["type"] = "function"
+                    // Our workspace schemas intentionally allow optional properties.
+                    definition["strict"] = false
+                    return definition
+                }
+            }
+            if supportsOpenAIReasoning(provider.model), !provider.reasoningEffort.isEmpty {
+                body["reasoning"] = ["effort": provider.reasoningEffort]
+            }
+        case .anthropic:
+            let system = messages.filter { $0.role == .system }.map(\.content).joined(separator: "\n\n")
+            if !system.isEmpty { body["system"] = system }
+            body["max_tokens"] = 4096
+            var turns: [[String: Any]] = []
+            for message in messages where message.role != .system {
+                let role = message.role == .assistant ? "assistant" : "user"
+                var content: [[String: Any]] = []
+                if message.role == .tool {
+                    content.append(["type": "tool_result", "tool_use_id": try requiredToolID(message), "content": message.content])
+                } else {
+                    if !message.content.isEmpty { content.append(["type": "text", "text": message.content]) }
+                    for call in message.toolCalls {
+                        content.append(["type": "tool_use", "id": call.id, "name": call.name, "input": try argumentsObject(call.arguments, name: call.name)])
+                    }
+                }
+                // Empty text blocks are invalid, and adjacent tool results must share one user turn.
+                guard !content.isEmpty else { continue }
+                if let last = turns.last, last["role"] as? String == role {
+                    let previous = last["content"] as? [[String: Any]] ?? []
+                    turns[turns.count - 1]["content"] = previous + content
+                } else {
+                    turns.append(["role": role, "content": content])
+                }
+            }
+            body["messages"] = turns
+            if !tools.isEmpty {
+                body["tools"] = tools.map { ["name": $0.name, "description": $0.description, "input_schema": $0.parameters.mapValues(\.foundation)] as [String: Any] }
+            }
+        case .ollama:
+            var names: [String: String] = [:]
+            body["messages"] = try messages.map { message -> [String: Any] in
+                var item: [String: Any] = ["role": message.role.rawValue, "content": message.content]
+                if message.role == .tool {
+                    let id = try requiredToolID(message)
+                    if let name = names[id] { item["tool_name"] = name }
+                }
+                if !message.toolCalls.isEmpty {
+                    item["tool_calls"] = try message.toolCalls.map { call -> [String: Any] in
+                        names[call.id] = call.name
+                        return ["function": ["name": call.name, "arguments": try argumentsObject(call.arguments, name: call.name)]]
+                    }
+                }
+                return item
+            }
+            if !tools.isEmpty {
+                body["tools"] = tools.map { ["type": "function", "function": functionDefinition($0)] as [String: Any] }
+            }
+        }
+        return try makeRequest(url: endpoint(provider: provider, listingModels: false), provider: provider, apiKey: apiKey, body: body)
+    }
+
+    func decodeResponse(_ data: Data, kind: ProviderKind) throws -> ModelResponse {
+        let root = try object(data)
+        if let error = errorMessage(root) { throw ProviderClientError.invalidResponse(error) }
+        var text: [String] = []
+        var calls: [ToolCall] = []
+        switch kind {
+        case .openAIChat:
+            guard let choices = root["choices"] as? [[String: Any]], let first = choices.first,
+                  let message = first["message"] as? [String: Any] else {
+                throw ProviderClientError.invalidResponse("The chat response is missing its assistant message.")
+            }
+            if let content = message["content"] as? String { text.append(content) }
+            if let blocks = message["content"] as? [[String: Any]] {
+                text += blocks.compactMap { $0["text"] as? String }
+            }
+            if let refusal = message["refusal"] as? String, text.allSatisfy({ $0.isEmpty }) { text.append(refusal) }
+            if let rawCalls = message["tool_calls"] as? [[String: Any]] {
+                for item in rawCalls { calls.append(try functionCall(item, kind: kind)) }
+            }
+        case .openAIResponses:
+            if let status = root["status"] as? String, ["failed", "cancelled", "incomplete", "queued", "in_progress"].contains(status) {
+                let detail = (root["incomplete_details"] as? [String: Any])?["reason"] as? String ?? status
+                throw ProviderClientError.invalidResponse("The Responses request did not complete: \(detail).")
+            }
+            guard let output = root["output"] as? [[String: Any]] else {
+                throw ProviderClientError.invalidResponse("The Responses result is missing its output array.")
+            }
+            for item in output {
+                switch item["type"] as? String {
+                case "message":
+                    for block in item["content"] as? [[String: Any]] ?? [] {
+                        if let value = block["text"] as? String { text.append(value) }
+                        else if let refusal = block["refusal"] as? String { text.append(refusal) }
+                    }
+                case "function_call": calls.append(try functionCall(item, kind: kind))
+                default: break // Reasoning summaries are not assistant output.
+                }
+            }
+        case .anthropic:
+            guard let content = root["content"] as? [[String: Any]] else {
+                throw ProviderClientError.invalidResponse("The Messages response is missing its content array.")
+            }
+            for block in content {
+                if block["type"] as? String == "text", let value = block["text"] as? String { text.append(value) }
+                if block["type"] as? String == "tool_use" { calls.append(try functionCall(block, kind: kind)) }
+            }
+        case .ollama:
+            guard let message = root["message"] as? [String: Any] else {
+                throw ProviderClientError.invalidResponse("The Ollama response is missing its assistant message.")
+            }
+            if let content = message["content"] as? String { text.append(content) }
+            for item in message["tool_calls"] as? [[String: Any]] ?? [] {
+                calls.append(try functionCall(item, kind: kind))
+            }
+        }
+        let combined = text.joined(separator: "\n")
+        guard !combined.isEmpty || !calls.isEmpty else {
+            throw ProviderClientError.invalidResponse("The provider returned neither text nor tool calls.")
+        }
+        return ModelResponse(text: combined, toolCalls: calls)
+    }
+
+    private func functionCall(_ item: [String: Any], kind: ProviderKind) throws -> ToolCall {
+        let function = (kind == .openAIChat || kind == .ollama) ? item["function"] as? [String: Any] : item
+        guard let function = function, let name = function["name"] as? String, !name.isEmpty else {
+            throw ProviderClientError.invalidResponse("The provider returned a tool call without a function name.")
+        }
+        let id: String
+        if kind == .ollama { id = item["id"] as? String ?? "call_\(UUID().uuidString)" }
+        else {
+            let field = kind == .openAIResponses ? "call_id" : "id"
+            guard let value = item[field] as? String, !value.isEmpty else {
+                throw ProviderClientError.invalidResponse("The provider returned a tool call without its \(field).")
+            }
+            id = value
+        }
+        let raw = function[kind == .anthropic ? "input" : "arguments"]
+        let arguments: String
+        if let value = raw as? String {
+            _ = try argumentsObject(value, name: name)
+            arguments = value
+        } else if let value = raw as? [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+            arguments = String(decoding: data, as: UTF8.self)
+        } else {
+            throw ProviderClientError.invalidToolArguments(name)
+        }
+        return ToolCall(id: id, name: name, arguments: arguments)
+    }
+
+    private func functionDefinition(_ tool: ToolDefinition) -> [String: Any] {
+        ["name": tool.name, "description": tool.description, "parameters": tool.parameters.mapValues(\.foundation)]
+    }
+
+    private func argumentsObject(_ value: String, name: String) throws -> [String: Any] {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(value.utf8)), let result = object as? [String: Any] else {
+            throw ProviderClientError.invalidToolArguments(name)
+        }
+        return result
+    }
+
+    private func requiredToolID(_ message: ChatMessage) throws -> String {
+        guard let id = message.toolCallID, !id.isEmpty else {
+            throw ProviderClientError.invalidConfiguration("A tool result is missing its call ID.")
+        }
+        return id
+    }
+
+    private func supportsOpenAIReasoning(_ model: String) -> Bool {
+        let name = model.lowercased().split(separator: "/").last.map(String.init) ?? model.lowercased()
+        return name.hasPrefix("o1") || name.hasPrefix("o3") || name.hasPrefix("o4") || name.hasPrefix("gpt-5")
+    }
+
+    private func endpoint(provider: ProviderConfig, listingModels: Bool) throws -> URL {
+        let base = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var components = URLComponents(string: base), let scheme = components.scheme?.lowercased(),
+              ["https", "http"].contains(scheme), let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil, components.fragment == nil else {
+            throw ProviderClientError.invalidConfiguration("The provider base URL must be an absolute HTTP or HTTPS URL without embedded credentials or a fragment.")
+        }
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        // Accept either an API base URL or a pasted completion endpoint.
+        let suffixes = provider.kind == .ollama ? ["/api/chat", "/api/tags"] : ["/chat/completions", "/responses", "/messages", "/models"]
+        for suffix in suffixes where path.hasSuffix(suffix) {
+            path.removeLast(suffix.count)
+            break
+        }
+        if provider.kind == .ollama {
+            if !path.hasSuffix("/api") { path += "/api" }
+            path += listingModels ? "/tags" : "/chat"
+        } else {
+            if path.isEmpty { path = "/v1" }
+            if listingModels { path += "/models" }
+            else {
+                switch provider.kind {
+                case .openAIChat: path += "/chat/completions"
+                case .openAIResponses: path += "/responses"
+                case .anthropic: path += "/messages"
+                case .ollama: break
+                }
+            }
+        }
+        components.path = path
+        guard let url = components.url else { throw ProviderClientError.invalidConfiguration("Invalid provider URL.") }
+        return url
+    }
+
+    private func makeRequest(url: URL, provider: ProviderConfig, apiKey: String, body: [String: Any]?) throws -> URLRequest {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !provider.requiresAPIKey || !key.isEmpty else {
+            throw ProviderClientError.invalidConfiguration("An API key is required for \(provider.name).")
+        }
+        guard !key.contains("\r"), !key.contains("\n") else {
+            throw ProviderClientError.invalidConfiguration("The API key contains an invalid newline.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = body == nil ? "GET" : "POST"
+        request.timeoutInterval = 120
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if provider.kind == .anthropic {
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            if !key.isEmpty { request.setValue(key, forHTTPHeaderField: "x-api-key") }
+        } else if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        if let body = body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            guard JSONSerialization.isValidJSONObject(body) else {
+                throw ProviderClientError.invalidConfiguration("The request contains an invalid JSON value.")
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        }
+        return request
+    }
+
+    private func perform(_ request: URLRequest, apiKey: String) async throws -> Data {
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ProviderClientError.invalidResponse("The provider returned a non-HTTP response.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            var message = root.flatMap { errorMessage($0) } ?? String(data: data, encoding: .utf8) ?? ""
+            let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty { message = message.replacingOccurrences(of: key, with: "[redacted]") }
+            message = String(message.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
+            if message.isEmpty { message = HTTPURLResponse.localizedString(forStatusCode: http.statusCode) }
+            let requestID = http.value(forHTTPHeaderField: "x-request-id") ?? http.value(forHTTPHeaderField: "request-id")
+            throw ProviderClientError.http(statusCode: http.statusCode, message: message, requestID: requestID)
+        }
+        return data
+    }
+
+    private func object(_ data: Data) throws -> [String: Any] {
+        do {
+            guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw ProviderClientError.invalidResponse("The provider response is not a JSON object.")
+            }
+            return result
+        } catch let error as ProviderClientError { throw error }
+        catch { throw ProviderClientError.invalidResponse("The provider returned malformed JSON: \(error.localizedDescription)") }
+    }
+
+    private func errorMessage(_ root: [String: Any]) -> String? {
+        if let error = root["error"] as? String { return error }
+        if let error = root["error"] as? [String: Any] {
+            return error["message"] as? String ?? error["type"] as? String ?? "The provider returned an error."
+        }
+        if root["type"] as? String == "error" { return root["message"] as? String ?? "The provider returned an error." }
+        // Some compatible servers use a top-level message on HTTP failures.
+        if root["message"] is String, root["choices"] == nil, root["output"] == nil, root["content"] == nil {
+            return root["message"] as? String
+        }
+        return nil
+    }
+}
+
+enum ProviderClientError: Error, LocalizedError, Sendable {
+    case invalidConfiguration(String)
+    case invalidResponse(String)
+    case invalidToolArguments(String)
+    case http(statusCode: Int, message: String, requestID: String?)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidConfiguration(let message), .invalidResponse(let message): return message
+        case .invalidToolArguments(let name): return "The tool call for \(name) contains invalid JSON arguments; expected an object."
+        case .http(let statusCode, let message, let requestID):
+            let reference = requestID.map { " (request \($0))" } ?? ""
+            return "Provider HTTP \(statusCode)\(reference): \(message)"
+        }
+    }
+}

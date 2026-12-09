@@ -1,0 +1,128 @@
+import Foundation
+
+public enum JSONValue: Codable, Equatable, Sendable {
+    case string(String), number(Double), bool(Bool), object([String: JSONValue]), array([JSONValue]), null
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(Double.self) { self = .number(v) }
+        else if let v = try? c.decode(String.self) { self = .string(v) }
+        else if let v = try? c.decode([String: JSONValue].self) { self = .object(v) }
+        else { self = .array(try c.decode([JSONValue].self)) }
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try c.encode(v)
+        case .number(let v): try c.encode(v)
+        case .bool(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .null: try c.encodeNil()
+        }
+    }
+    public var stringValue: String? { if case .string(let v) = self { return v }; return nil }
+    public var objectValue: [String: JSONValue]? { if case .object(let v) = self { return v }; return nil }
+    public var foundation: Any {
+        switch self {
+        case .string(let v): return v
+        case .number(let v): return v
+        case .bool(let v): return v
+        case .object(let v): return v.mapValues(\.foundation)
+        case .array(let v): return v.map(\.foundation)
+        case .null: return NSNull()
+        }
+    }
+}
+
+public enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case openAIChat, openAIResponses, anthropic, ollama
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .openAIChat: return "Chat Completions"
+        case .openAIResponses: return "Responses API"
+        case .anthropic: return "Anthropic Messages"
+        case .ollama: return "Ollama"
+        }
+    }
+}
+public struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
+    public var id = UUID()
+    public var name: String
+    public var kind: ProviderKind
+    public var baseURL: String
+    public var model: String
+    public var requiresAPIKey = true
+    public var reasoningEffort = "medium"
+    public init(id: UUID = UUID(), name: String, kind: ProviderKind, baseURL: String, model: String, requiresAPIKey: Bool = true, reasoningEffort: String = "medium") {
+        self.id = id; self.name = name; self.kind = kind; self.baseURL = baseURL; self.model = model; self.requiresAPIKey = requiresAPIKey; self.reasoningEffort = reasoningEffort
+    }
+}
+public enum MessageRole: String, Codable, Sendable { case system, user, assistant, tool }
+public struct ToolCall: Identifiable, Codable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var arguments: String
+    public init(id: String, name: String, arguments: String) { self.id = id; self.name = name; self.arguments = arguments }
+}
+public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
+    public var id = UUID()
+    public var role: MessageRole
+    public var content: String
+    public var toolCalls: [ToolCall] = []
+    public var toolCallID: String?
+    public var createdAt = Date()
+    public init(role: MessageRole, content: String, toolCalls: [ToolCall] = [], toolCallID: String? = nil) {
+        self.role = role; self.content = content; self.toolCalls = toolCalls; self.toolCallID = toolCallID
+    }
+}
+public struct ToolDefinition: Sendable {
+    public var name: String
+    public var description: String
+    public var parameters: [String: JSONValue]
+    public init(name: String, description: String, parameters: [String: JSONValue]) { self.name = name; self.description = description; self.parameters = parameters }
+}
+public struct ModelResponse: Sendable {
+    public var text: String
+    public var toolCalls: [ToolCall]
+    public init(text: String, toolCalls: [ToolCall] = []) { self.text = text; self.toolCalls = toolCalls }
+}
+public enum EventKind: String, Codable, Sendable { case thinking, tool, success, error }
+public struct AgentEvent: Identifiable, Codable, Hashable, Sendable {
+    public var id = UUID()
+    public var title: String
+    public var detail: String
+    public var kind: EventKind
+    public var createdAt = Date()
+    public init(title: String, detail: String = "", kind: EventKind) { self.title = title; self.detail = detail; self.kind = kind }
+}
+public struct Conversation: Identifiable, Codable, Hashable, Sendable {
+    public var id = UUID()
+    public var title = "New thread"
+    public var messages: [ChatMessage] = []
+    public var events: [AgentEvent] = []
+    public var providerID: UUID?
+    public var updatedAt = Date()
+    public var workspaceID = UUID()
+    public init() {}
+}
+public enum AgentMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case ask, agent
+    public var id: String { rawValue }
+    public var title: String { rawValue.capitalized }
+}
+public struct FileChange: Identifiable, Codable, Hashable, Sendable {
+    public var id = UUID()
+    public var path: String
+    public var before: String?
+    public var after: String
+    public init(path: String, before: String?, after: String) { self.path = path; self.before = before; self.after = after }
+}
+public struct WorkspaceEntry: Identifiable, Hashable, Sendable {
+    public var path: String
+    public var isDirectory: Bool
+    public var id: String { path }
+    public init(path: String, isDirectory: Bool) { self.path = path; self.isDirectory = isDirectory }
+}
