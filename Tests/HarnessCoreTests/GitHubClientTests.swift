@@ -29,7 +29,21 @@ final class GitHubClientTests: XCTestCase {
     }
 
     private func body(_ request: URLRequest) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        var data = request.httpBody
+        if data == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count < 0 { throw stream.streamError ?? CocoaError(.fileReadUnknown) }
+                if count == 0 { break }
+                collected.append(contentsOf: buffer.prefix(count))
+            }
+            data = collected
+        }
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(data)) as? [String: Any])
     }
 
     private func repository(_ id: Int, name: String) -> String {
