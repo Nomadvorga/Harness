@@ -103,7 +103,7 @@ public actor WorkspaceService {
             guard code == ENOENT else { throw WorkspaceError.fileSystem("Inspect file", code) }
             before = nil
         }
-        let temporary = ".harness-\(UUID().uuidString).tmp""
+        let temporary = ".harness-\(UUID().uuidString).tmp"
         let descriptor = openat(parent, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard descriptor >= 0 else { throw WorkspaceError.fileSystem("Create file", errno) }
         defer {
