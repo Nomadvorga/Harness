@@ -332,9 +332,14 @@ final class AppStore {
             workspaceCommands = try await WorkspaceCommand.loadAll(workspace: workspace)
         } catch { errorMessage = error.localizedDescription }
     }
-    func loadSkill(_ name: String) async -> String? {
+    struct SkillDocumentPage: Decodable {
+        let content: String
+        let next_offset: Int?
+    }
+    func loadSkill(_ name: String, offset: Int = 0) async -> SkillDocumentPage? {
         do {
-            return try await ExtendedToolExecutor(workspace: workspace).execute(name: "skill", arguments: ["name": .string(name)])
+            let json = try await ExtendedToolExecutor(workspace: workspace).execute(name: "skill", arguments: ["name": .string(name), "offset": .number(Double(offset))])
+            return try JSONDecoder().decode(SkillDocumentPage.self, from: Data(json.utf8))
         } catch { errorMessage = error.localizedDescription; return nil }
     }
     func cancelChild(_ id: String) async {

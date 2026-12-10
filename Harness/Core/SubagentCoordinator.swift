@@ -158,10 +158,11 @@ public actor SubagentCoordinator {
             try validateKeys(arguments, allowed: ["id", "message"])
             let id = try nonemptyString("id", arguments)
             let message = try nonemptyString("message", arguments)
-            guard let child = children[id] else { throw CoordinatorError.unknownAgent(id) }
+            guard var child = children[id] else { throw CoordinatorError.unknownAgent(id) }
             guard child.snapshot.status == .completed, child.task == nil else { throw CoordinatorError.notCompleted(id) }
             try checkCapacity()
-            children[id]?.snapshot.history.append(ChatMessage(role: .user, content: message))
+            child.snapshot.history.append(ChatMessage(role: .user, content: message))
+            children[id] = child
             start(id)
             let response = try encode(toolSnapshot(id))
             await publish(id)
@@ -288,7 +289,10 @@ public actor SubagentCoordinator {
             // before the final observer callback is delivered.
             children[id] = child
             await publish(id)
-            if children[id]?.snapshot.generation == generation { children[id]?.task = nil }
+            if var current = children[id], current.snapshot.generation == generation {
+                current.task = nil
+                children[id] = current
+            }
             return child.snapshot
         }
         var final = initial
@@ -300,16 +304,21 @@ public actor SubagentCoordinator {
     }
 
     private func record(_ message: ChatMessage, id: String, generation: Int) async {
-        guard children[id]?.snapshot.generation == generation else { return }
-        children[id]?.snapshot.history.append(message)
-        children[id]?.snapshot.updatedAt = Date()
+        guard var child = children[id], child.snapshot.generation == generation else { return }
+        child.snapshot.history.append(message)
+        child.snapshot.updatedAt = Date()
+        children[id] = child
         await publish(id)
     }
 
     private func record(_ usage: TokenUsage, id: String, generation: Int) async {
-        guard children[id]?.snapshot.generation == generation else { return }
-        children[id]?.snapshot.usage = children[id]?.snapshot.usage?.adding(usage) ?? usage
-        children[id]?.snapshot.updatedAt = Date()
+        guard var child = children[id], child.snapshot.generation == generation else { return }
+        // Mutating a dictionary subscript opens an exclusive access to the whole
+        // dictionary. Compute from a local child before assigning it back.
+        let accumulated = child.snapshot.usage?.adding(usage) ?? usage
+        child.snapshot.usage = accumulated
+        child.snapshot.updatedAt = Date()
+        children[id] = child
         await onUsage(usage)
         await publish(id)
     }

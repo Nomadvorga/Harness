@@ -272,6 +272,7 @@ private struct WorkspaceSkillDetailView: View {
     let skill: WorkspaceSkill
     @State private var document: String?
     @State private var loading = true
+    @State private var nextOffset: Int?
     @Environment(\.workspaceAppearance) private var appearance
 
     var body: some View {
@@ -279,13 +280,16 @@ private struct WorkspaceSkillDetailView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text(skill.description).font(.subheadline).foregroundStyle(.secondary)
                 Text(skill.path).font(.caption.monospaced()).foregroundStyle(.secondary)
+                if let document {
+                    Text(document).font(.body.monospaced()).textSelection(.enabled)
+                }
                 if loading {
                     ProgressView("Loading skill…")
-                } else if let document {
-                    Text(document).font(.body.monospaced()).textSelection(.enabled)
-                } else {
+                } else if document == nil {
                     ContentUnavailableView("Could not load skill", systemImage: "doc.questionmark")
                     Button("Try again") { Task { await load() } }
+                } else if nextOffset != nil {
+                    Button("Load more") { Task { await load(append: true) } }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
         }
@@ -295,10 +299,13 @@ private struct WorkspaceSkillDetailView: View {
         .task(id: skill.name) { await load() }
     }
 
-    private func load() async {
+    private func load(append: Bool = false) async {
         loading = true
-        document = await store.loadSkill(skill.name)
-        loading = false
+        defer { loading = false }
+        if let page = await store.loadSkill(skill.name, offset: append ? nextOffset ?? 0 : 0) {
+            document = (append ? document ?? "" : "") + page.content
+            nextOffset = page.next_offset
+        }
     }
 }
 
