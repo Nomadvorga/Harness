@@ -398,7 +398,7 @@ public actor ExtendedToolExecutor {
     }
 
     private static func skillJSON(_ skill: WorkspaceSkill) -> JSONValue {
-        .object(["name": .string(skill.name), "display_name": .string(skill.displayName), "description": .string(skill.description), "preview": .string(String(skill.description.prefix(200))), "path": .string(skill.path), "base_directory": .string(skill.baseDirectory), "automatic_invocation": .bool(skill.automaticInvocation), "source": .string(BuiltInSkills.contains(skill) ? "builtin" : "workspace"), "resources": .array(((try? BuiltInSkills.resources(name: skill.name)) ?? []).map(JSONValue.string))])
+        .object(["name": .string(skill.name), "display_name": .string(skill.displayName), "description": .string(skill.description), "preview": .string(String(skill.description.prefix(200))), "path": .string(skill.path), "base_directory": .string(skill.baseDirectory), "automatic_invocation": .bool(skill.automaticInvocation), "source": .string(BuiltInSkills.contains(skill) ? "builtin" : "workspace"), "resources": .array((BuiltInSkills.contains(skill) ? (try? BuiltInSkills.resources(name: skill.name)) ?? [] : []).map(JSONValue.string))])
     }
 
     private func loadCommand(_ arguments: [String: JSONValue]) async throws -> String {

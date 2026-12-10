@@ -34,6 +34,11 @@ final class BuiltInSkillsTests: XCTestCase {
         let result = try await executor.execute(name: "skill", arguments: ["name": .string("office")])
         let fields = try JSONDecoder().decode([String: JSONValue].self, from: Data(result.utf8))
         XCTAssertEqual(fields["source"], .string("workspace"))
+        XCTAssertEqual(fields["resources"], .array([]))
+        let listing = try await executor.execute(name: "list_skills", arguments: [:])
+        let listingFields = try JSONDecoder().decode([String: JSONValue].self, from: Data(listing.utf8))
+        guard case .array(let entries)? = listingFields["skills"] else { return XCTFail("Missing skills") }
+        XCTAssertEqual(entries.first { $0.objectValue?["name"] == .string("office") }?.objectValue?["resources"], .array([]))
         XCTAssertEqual(fields["content"], .string("Custom office guidance"))
         XCTAssertNotEqual(try BuiltInSkills.read(name: "office"), "Custom office guidance")
     }

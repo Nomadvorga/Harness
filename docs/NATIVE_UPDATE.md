@@ -14,12 +14,15 @@ This document describes the integrated source, rather than claiming OpenCode run
 - Compaction retains complete recent user/tool groups, summarizes bounded older chunks, and atomically saves a separate request-history baseline. Full visible messages remain stored. Summary requests budget the configured context window and output headroom. Empty, failed, oversized or cancelled compaction does not replace history; reported usage from completed intermediate requests is retained. A per-run growth guard avoids repeatedly paying to compact the same retained turn.
 - Changing model, protocol, endpoint, account key or conversation provider clears opaque Responses continuation items; public assistant text/tool calls remain. Prices reset on model/protocol changes.
 - System/light/dark themes, five adaptive backgrounds and five accents update through the SwiftUI environment without resetting drafts/navigation.
+- Six bundled Harness skill adaptations and their reference documents ship in the Swift package resource bundle. Workspace IDs take precedence; bundled resources load with `skill_resource` and are readable in the Skills UI. The documents distinguish actual tools from Pocket-only dependencies.
+- A separately configured HTTPS runtime adds real host Bash/Python/Node execution and remote text file tools. Explicit push/pull bridges the separate native/host workspaces for files up to 24,000 characters. Host commands have deadlines and bounded output; cancellation stops local waiting and an accepted command may continue until timeout.
+- Connected GitHub PAT tools read repositories, files and refs; create branches/PRs; and commit selected native UTF-8 files to the user-requested branch, including main. Commits require the observed head SHA, validate the remote tree, and use a nonforce ref update. PAT and runtime access tokens remain separate Keychain entries; redirects are refused.
 
 ## Verification
 
 Source checks and deterministic regression tests were added for payload formats, usage, commands, attachments, tool confinement/stale writes, child lifecycle, compaction boundaries/budgets and runner callback integration. The development session runs on iOS without Swift or Xcode; it cannot execute XCTest, typecheck SwiftUI, or build/install this source locally.
 
-The existing macOS CI runs `swift test --parallel`, builds the iOS Simulator app, and archives an unsigned device app. A passing CI result is required before merge. Unsigned artifacts require signing before installation. Camera/Photos/Files permissions, keyboard and Dynamic Type layout, theme contrast, Stop/retry, relaunch and sharing still require device/simulator interaction checks even after compilation passes.
+The macOS CI runs the full Python runtime tests, `swift test --parallel`, builds the iOS Simulator app, and archives an unsigned device app. The first runtime/PAT integration commit passed all these stages in [run 48509549576](https://github.com/Nomadvorga/Harness/actions/runs/48509549576); subsequent review fixes are validated separately before main publication. Unsigned artifacts require signing before installation. Camera/Photos/Files permissions, keyboard and Dynamic Type layout, theme contrast, Stop/retry, relaunch and sharing still require device/simulator interaction checks even after compilation passes.
 
 ## Boundaries
 

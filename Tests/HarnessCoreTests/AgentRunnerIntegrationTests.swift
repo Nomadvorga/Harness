@@ -201,6 +201,26 @@ final class AgentRunnerIntegrationTests: XCTestCase {
         XCTAssertTrue(results.allSatisfy { $0.content.contains("User denied") })
     }
 
+    func testCancelledDispatchedMutationHasUnknownOutcomeWhileLaterCallsWereNotExecuted() async throws {
+        let fixture = RunnerIntegrationFixture(responses: [ModelResponse(text: "", toolCalls: [
+            ToolCall(id: "accepted", name: "bash", arguments: "{}"),
+            ToolCall(id: "unstarted", name: "github_commit", arguments: "{}")
+        ])])
+        let runner = AgentRunner(completion: { _, _, history, tools in await fixture.complete(history, tools: tools) })
+        do {
+            try await runner.run(provider: provider, apiKey: "", messages: [], workspace: workspace(), mode: .agent,
+                                 extraTools: [definition("bash"), definition("github_commit")], executeExtra: { _, _ in throw CancellationError() },
+                                 approve: { _ in false }, onEvent: { _ in }, onMessage: { await fixture.message($0) }, onChange: { _ in })
+            XCTFail("Expected cancellation")
+        } catch is CancellationError { }
+        let snapshot = await fixture.snapshot()
+        let results = snapshot.messages.filter { $0.role == .tool }
+        XCTAssertEqual(results.count, 2)
+        XCTAssertTrue(results.first?.content.contains("outcome is unknown") == true)
+        XCTAssertFalse(results.first?.content.contains("not executed") == true)
+        XCTAssertTrue(results.last?.content.contains("not executed") == true)
+    }
+
     func testReadOnlyRemovesExecutionAndExternalMutations() async throws {
         let names = Array(AgentRunner.mutatingToolNames).sorted()
         let fixture = RunnerIntegrationFixture(responses: [ModelResponse(text: "Done")])

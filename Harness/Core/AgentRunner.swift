@@ -53,6 +53,7 @@ public struct AgentRunner: Sendable {
     ) async throws {
         let tools = (Self.tools + extraTools).filter { !readOnly || !Self.mutatingToolNames.contains($0.name) }
         var pendingToolCalls: [ToolCall] = []
+        var startedMutationID: String?
         do {
             guard (1...64).contains(maxSteps) else { throw RunnerError.invalidStepLimit }
             let system = Self.systemMessage
@@ -107,6 +108,7 @@ public struct AgentRunner: Sendable {
                             }
                         }
                         try Task.checkCancellation()
+                        if Self.mutatingToolNames.contains(call.name) { startedMutationID = call.id }
                         if extraTools.contains(where: { $0.name == call.name }), let executeExtra {
                             result = try await executeExtra(call.name, arguments)
                         } else {
@@ -123,6 +125,7 @@ public struct AgentRunner: Sendable {
                     history.append(message)
                     await onMessage(message)
                     pendingToolCalls.removeFirst()
+                    startedMutationID = nil
                 }
             }
             throw RunnerError.stepLimitReached(maxSteps)
@@ -130,7 +133,10 @@ public struct AgentRunner: Sendable {
             // Persist matching results for unfinished calls so the next turn remains valid
             // for providers that require one tool result per assistant tool call.
             for call in pendingToolCalls {
-                await onMessage(ChatMessage(role: .tool, content: Self.json(["error": .string("Tool was not executed because the run stopped.")]), toolCallID: call.id))
+                let detail = call.id == startedMutationID
+                    ? "The run stopped after this mutation was dispatched. Its outcome is unknown and side effects may have completed or may continue remotely. Inspect the relevant files, host or GitHub ref before retrying; cancellation does not roll it back."
+                    : "Tool was not executed because the run stopped."
+                await onMessage(ChatMessage(role: .tool, content: Self.json(["error": .string(detail)]), toolCallID: call.id))
             }
             if error is CancellationError || Task.isCancelled {
                 await onEvent(AgentEvent(title: "Stopped", detail: "The run was cancelled.", kind: .tool))

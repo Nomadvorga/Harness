@@ -18,3 +18,5 @@ xcuserdata/
 .env.*
 !.env.example
 Harness/Resources/Info.plist
+__pycache__/
+*.py[cod]
