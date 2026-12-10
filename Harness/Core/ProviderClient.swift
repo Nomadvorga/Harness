@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Non-streaming adapters for the four supported wire protocols.
+/// Adapters for the four supported wire protocols, including buffered OpenAI SSE responses.
 public struct ProviderClient: Sendable {
     let session: URLSession
 
@@ -13,8 +13,18 @@ public struct ProviderClient: Sendable {
 
     public func complete(provider: ProviderConfig, apiKey: String, messages: [ChatMessage], tools: [ToolDefinition]) async throws -> ModelResponse {
         let request = try completionRequest(provider: provider, apiKey: apiKey, messages: messages, tools: tools)
-        let data = try await perform(request, apiKey: apiKey)
-        return try decodeResponse(data, kind: provider.kind)
+        do {
+            let data = try await perform(request, apiKey: apiKey)
+            // Some compatible servers ignore stream=true and still return JSON.
+            return try decodeCompletion(data, kind: provider.kind)
+        } catch let error as ProviderClientError {
+            if case .http(let status, let message, let requestID) = error {
+                let context = "Request: \(provider.kind.title), model \(provider.model), stream=\(provider.usesStreaming)."
+                let hint = status == 400 ? "\nCheck that the protocol, model ID and Streaming response setting match this gateway." : ""
+                throw ProviderClientError.http(statusCode: status, message: message + "\n" + context + hint, requestID: requestID).redacting(apiKey)
+            }
+            throw error.redacting(apiKey)
+        }
     }
 
     public func models(provider: ProviderConfig, apiKey: String) async throws -> [String] {
@@ -64,7 +74,7 @@ public struct ProviderClient: Sendable {
         guard !provider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ProviderClientError.invalidConfiguration("Choose a model before sending a message.")
         }
-        var body: [String: Any] = ["model": provider.model, "stream": false]
+        var body: [String: Any] = ["model": provider.model.trimmingCharacters(in: .whitespacesAndNewlines), "stream": provider.usesStreaming]
         switch provider.kind {
         case .openAIChat:
             body["messages"] = try messages.map { message -> [String: Any] in
@@ -85,13 +95,20 @@ public struct ProviderClient: Sendable {
                 body["reasoning_effort"] = provider.reasoningEffort
             }
         case .openAIResponses:
+            // Keep instructions outside input for gateways backed by the Codex Responses endpoint.
+            body["instructions"] = messages.filter { $0.role == .system }.map(\.content).joined(separator: "\n\n")
+            body["include"] = ["reasoning.encrypted_content"]
             var input: [[String: Any]] = []
-            for message in messages {
-                if message.role == .tool {
+            for message in messages where message.role != .system {
+                if message.role == .assistant, let output = message.responsesOutput {
+                    // With store=false, reasoning items must travel with their function calls.
+                    input += output.compactMap { $0.foundation as? [String: Any] }
+                } else if message.role == .tool {
                     input.append(["type": "function_call_output", "call_id": try requiredToolID(message), "output": message.content])
                 } else {
                     if !message.content.isEmpty || message.toolCalls.isEmpty {
-                        input.append(["role": message.role.rawValue, "content": message.content])
+                        let type = message.role == .assistant ? "output_text" : "input_text"
+                        input.append(["type": "message", "role": message.role.rawValue, "content": [["type": type, "text": message.content]]])
                     }
                     for call in message.toolCalls {
                         input.append(["type": "function_call", "call_id": call.id, "name": call.name, "arguments": call.arguments])
@@ -223,7 +240,110 @@ public struct ProviderClient: Sendable {
         guard !combined.isEmpty || !calls.isEmpty else {
             throw ProviderClientError.invalidResponse("The provider returned neither text nor tool calls.")
         }
-        return ModelResponse(text: combined, toolCalls: calls)
+        var result = ModelResponse(text: combined, toolCalls: calls)
+        if kind == .openAIResponses, let output = root["output"] as? [[String: Any]] {
+            result.responsesOutput = try JSONDecoder().decode([JSONValue].self, from: JSONSerialization.data(withJSONObject: output))
+        }
+        return result
+    }
+
+    /// SSE is buffered by URLSession; never execute partial tool arguments from an interrupted stream.
+    func decodeCompletion(_ data: Data, kind: ProviderKind) throws -> ModelResponse {
+        if (try? JSONSerialization.jsonObject(with: data)) != nil {
+            return try decodeResponse(data, kind: kind)
+        }
+        guard kind == .openAIChat || kind == .openAIResponses,
+              let source = String(data: data, encoding: .utf8) else {
+            return try decodeResponse(data, kind: kind)
+        }
+        let frames = try serverEvents(source)
+        if kind == .openAIResponses {
+            for frame in frames {
+                if let error = errorMessage(frame) { throw ProviderClientError.invalidResponse(error) }
+                let type = frame["type"] as? String ?? ""
+                if ["response.failed", "response.incomplete", "response.cancelled"].contains(type) {
+                    let response = frame["response"] as? [String: Any] ?? [:]
+                    let detail = errorMessage(response) ?? (response["incomplete_details"] as? [String: Any])?["reason"] as? String ?? type
+                    throw ProviderClientError.invalidResponse("The Responses stream did not complete: \(detail).")
+                }
+                if type == "response.completed", let response = frame["response"] as? [String: Any] {
+                    return try decodeResponse(JSONSerialization.data(withJSONObject: response), kind: kind)
+                }
+            }
+            throw ProviderClientError.invalidResponse("The Responses stream ended before response.completed. No partial tools were executed.")
+        }
+
+        var text = ""
+        var refusal = ""
+        var calls: [Int: [String: Any]] = [:]
+        var finished = false
+        for frame in frames {
+            if let error = errorMessage(frame) { throw ProviderClientError.invalidResponse(error) }
+            guard let choices = frame["choices"] as? [[String: Any]],
+                  let choice = choices.first(where: { ($0["index"] as? Int ?? 0) == 0 }) else { continue }
+            if let reason = choice["finish_reason"] as? String {
+                guard ["stop", "tool_calls", "function_call"].contains(reason) else {
+                    throw ProviderClientError.invalidResponse("The chat stream did not complete: \(reason).")
+                }
+                finished = true
+            }
+            let delta = choice["delta"] as? [String: Any] ?? [:]
+            text += delta["content"] as? String ?? ""
+            refusal += delta["refusal"] as? String ?? ""
+            for item in delta["tool_calls"] as? [[String: Any]] ?? [] {
+                guard let index = item["index"] as? Int, (0..<32).contains(index) else {
+                    throw ProviderClientError.invalidResponse("The stream returned an invalid tool call index.")
+                }
+                var call = calls[index] ?? [:]
+                if let id = item["id"] as? String { call["id"] = id }
+                var function = call["function"] as? [String: Any] ?? [:]
+                if let part = item["function"] as? [String: Any] {
+                    for key in ["name", "arguments"] {
+                        if let value = part[key] as? String { function[key] = (function[key] as? String ?? "") + value }
+                    }
+                }
+                call["function"] = function
+                call["type"] = "function"
+                calls[index] = call
+            }
+        }
+        guard finished, frames.last?["harness_stream_done"] as? Bool == true else {
+            throw ProviderClientError.invalidResponse("The chat stream ended before its completion marker. No partial tools were executed.")
+        }
+        let message: [String: Any] = ["content": text.isEmpty ? refusal : text, "tool_calls": calls.keys.sorted().compactMap { calls[$0] }]
+        return try decodeResponse(JSONSerialization.data(withJSONObject: ["choices": [["message": message]]]), kind: kind)
+    }
+
+    private func serverEvents(_ source: String) throws -> [[String: Any]] {
+        var events: [[String: Any]] = []
+        var lines: [String] = []
+        var eventName = ""
+        func appendEvent() throws {
+            defer { lines = []; eventName = "" }
+            guard !lines.isEmpty else { return }
+            let payload = lines.joined(separator: "\n")
+            if payload == "[DONE]" {
+                events.append(["harness_stream_done": true])
+                return
+            }
+            var event = try object(Data(payload.utf8))
+            if event["type"] == nil, !eventName.isEmpty { event["type"] = eventName }
+            events.append(event)
+        }
+        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        for line in normalized.components(separatedBy: "\n") {
+            if line.isEmpty { try appendEvent() }
+            else if line.hasPrefix("data:") {
+                var value = String(line.dropFirst(5))
+                if value.hasPrefix(" ") { value.removeFirst() }
+                lines.append(value)
+            } else if line.hasPrefix("event:") {
+                eventName = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        try appendEvent()
+        guard !events.isEmpty else { throw ProviderClientError.invalidResponse("The provider returned neither JSON nor a valid event stream.") }
+        return events
     }
 
     private func functionCall(_ item: [String: Any], kind: ProviderKind) throws -> ToolCall {
@@ -274,7 +394,7 @@ public struct ProviderClient: Sendable {
 
     private func supportsOpenAIReasoning(_ model: String) -> Bool {
         let name = model.lowercased().split(separator: "/").last.map(String.init) ?? model.lowercased()
-        return name.hasPrefix("o1") || name.hasPrefix("o3") || name.hasPrefix("o4") || name.hasPrefix("gpt-5")
+        return name.hasPrefix("o1") || name.hasPrefix("o3") || name.hasPrefix("o4") || name.hasPrefix("gpt-5") || name.hasPrefix("gpt-6")
     }
 
     private func endpoint(provider: ProviderConfig, listingModels: Bool) throws -> URL {
@@ -328,7 +448,11 @@ public struct ProviderClient: Sendable {
         request.httpMethod = body == nil ? "GET" : "POST"
         request.timeoutInterval = 120
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body = body, body["stream"] as? Bool == true {
+            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        } else {
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+        }
         if provider.kind == .anthropic {
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             if !key.isEmpty { request.setValue(key, forHTTPHeaderField: "x-api-key") }
@@ -358,7 +482,7 @@ public struct ProviderClient: Sendable {
             message = String(message.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
             if message.isEmpty { message = HTTPURLResponse.localizedString(forStatusCode: http.statusCode) }
             let requestID = http.value(forHTTPHeaderField: "x-request-id") ?? http.value(forHTTPHeaderField: "request-id")
-            throw ProviderClientError.http(statusCode: http.statusCode, message: message, requestID: requestID)
+            throw ProviderClientError.http(statusCode: http.statusCode, message: message, requestID: requestID).redacting(apiKey)
         }
         return data
     }
@@ -376,7 +500,15 @@ public struct ProviderClient: Sendable {
     private func errorMessage(_ root: [String: Any]) -> String? {
         if let error = root["error"] as? String { return error }
         if let error = root["error"] as? [String: Any] {
-            return error["message"] as? String ?? error["type"] as? String ?? "The provider returned an error."
+            var details = [error["message"] as? String ?? error["type"] as? String ?? "The provider returned an error."]
+            for key in ["code", "param"] {
+                if let value = error[key] as? String, !value.isEmpty { details.append("\(key): \(value)") }
+            }
+            for key in ["details", "innererror", "error"] {
+                let detail = error[key] as? String ?? (error[key] as? [String: Any])?["message"] as? String
+                if let detail = detail, !detail.isEmpty, !details.contains(detail) { details.append(detail) }
+            }
+            return details.joined(separator: " · ")
         }
         if root["type"] as? String == "error" { return root["message"] as? String ?? "The provider returned an error." }
         // Some compatible servers use a top-level message on HTTP failures.
@@ -392,6 +524,21 @@ enum ProviderClientError: Error, LocalizedError, Sendable {
     case invalidResponse(String)
     case invalidToolArguments(String)
     case http(statusCode: Int, message: String, requestID: String?)
+
+    func redacting(_ apiKey: String) -> ProviderClientError {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        func clean(_ value: String) -> String {
+            let redacted = key.isEmpty ? value : value.replacingOccurrences(of: key, with: "[redacted]")
+            return String(redacted.prefix(2400))
+        }
+        switch self {
+        case .invalidConfiguration(let message): return .invalidConfiguration(clean(message))
+        case .invalidResponse(let message): return .invalidResponse(clean(message))
+        case .invalidToolArguments(let name): return .invalidToolArguments(clean(name))
+        case .http(let code, let message, let requestID):
+            return .http(statusCode: code, message: clean(message), requestID: requestID.map(clean))
+        }
+    }
 
     var errorDescription: String? {
         switch self {

@@ -106,7 +106,23 @@ final class AppStore {
             if item.messages.isEmpty { item.title = String(prompt.prefix(48)) }
             item.messages.append(ChatMessage(role: .user, content: prompt))
         }
+        startRun(provider: provider, key: key, conversationID: id)
+    }
+    var canRetryMessage: Bool {
+        !isRunning && conversation?.messages.last?.role == .user && conversation?.events.last?.kind == .error
+    }
+    func retryLastMessage() {
+        guard canRetryMessage, let id = selectedConversationID, let provider = selectedProvider else { return }
+        let key = providerAPIKey(provider.id)
+        guard !provider.requiresAPIKey || !key.isEmpty else {
+            errorMessage = "Add an API key for \(provider.name) in Settings."; return
+        }
+        updateConversation(id) { $0.providerID = provider.id }
+        startRun(provider: provider, key: key, conversationID: id)
+    }
+    private func startRun(provider: ProviderConfig, key: String, conversationID id: UUID) {
         isRunning = true
+        errorMessage = nil
         status = "Working…"
         let history = conversation?.messages ?? []
         runTask = Task { [weak self] in

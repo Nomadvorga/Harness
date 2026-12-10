@@ -1,6 +1,6 @@
 import Foundation
 
-public enum JSONValue: Codable, Equatable, Sendable {
+public enum JSONValue: Codable, Hashable, Sendable {
     case string(String), number(Double), bool(Bool), object([String: JSONValue]), array([JSONValue]), null
     public init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
@@ -93,6 +93,9 @@ public struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
     public var reasoningEffort = "medium"
     /// Optional User-Agent override. Nil keeps the Harness default and decodes older saved providers.
     public var userAgent: String? = nil
+    /// Nil uses streaming for Responses, JSON for the other protocols; older providers decode unchanged.
+    public var streamResponses: Bool? = nil
+    public var usesStreaming: Bool { (kind == .openAIChat || kind == .openAIResponses) && (streamResponses ?? (kind == .openAIResponses)) }
     public var userAgentPreset: HTTPUserAgentPreset { HTTPUserAgentPreset.matching(userAgent) }
     public var effectiveUserAgent: String { userAgent ?? "DeepSeek-Harness" }
     public var hasValidUserAgent: Bool {
@@ -117,6 +120,8 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     public var content: String
     public var toolCalls: [ToolCall] = []
     public var toolCallID: String?
+    /// Opaque Responses items, including encrypted reasoning, retained for stateless continuation.
+    public var responsesOutput: [JSONValue]? = nil
     public var createdAt = Date()
     public init(role: MessageRole, content: String, toolCalls: [ToolCall] = [], toolCallID: String? = nil) {
         self.role = role; self.content = content; self.toolCalls = toolCalls; self.toolCallID = toolCallID
@@ -131,6 +136,7 @@ public struct ToolDefinition: Sendable {
 public struct ModelResponse: Sendable {
     public var text: String
     public var toolCalls: [ToolCall]
+    public var responsesOutput: [JSONValue]? = nil
     public init(text: String, toolCalls: [ToolCall] = []) { self.text = text; self.toolCalls = toolCalls }
 }
 public enum EventKind: String, Codable, Sendable { case thinking, tool, success, error }

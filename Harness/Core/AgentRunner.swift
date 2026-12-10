@@ -57,7 +57,8 @@ public struct AgentRunner: Sendable {
                 let response = try await completion(provider, apiKey, history, Self.tools)
                 try Task.checkCancellation()
                 guard response.toolCalls.count <= 32 else { throw RunnerError.tooManyToolCalls }
-                let assistant = ChatMessage(role: .assistant, content: response.text, toolCalls: response.toolCalls)
+                var assistant = ChatMessage(role: .assistant, content: response.text, toolCalls: response.toolCalls)
+                assistant.responsesOutput = response.responsesOutput
                 history.append(assistant)
                 pendingToolCalls = response.toolCalls
                 await onMessage(assistant)

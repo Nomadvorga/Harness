@@ -202,6 +202,11 @@ struct RootView: View {
                     if store.isRunning { ProgressView().controlSize(.mini) }
                     Text(store.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     Spacer()
+                    if store.canRetryMessage {
+                        Button("Retry", systemImage: "arrow.clockwise") { store.retryLastMessage() }
+                            .font(.caption)
+                            .accessibilityLabel("Retry unanswered message")
+                    }
                 }.padding(.horizontal, 6)
             }
             VStack(alignment: .leading, spacing: 12) {

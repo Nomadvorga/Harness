@@ -129,6 +129,14 @@ private struct ProviderEditorView: View {
                     }
                     TextField("Base URL", text: $provider.baseURL)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    if provider.kind == .openAIChat || provider.kind == .openAIResponses {
+                        Toggle("Streaming response", isOn: Binding(
+                            get: { provider.usesStreaming },
+                            set: { provider.streamResponses = $0 }
+                        ))
+                        Text("Enable for gateways that require streaming. The answer appears when the response finishes.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Toggle("Requires API key", isOn: $provider.requiresAPIKey)
                     if provider.requiresAPIKey {
                         SecureField("API key", text: $apiKey)
@@ -174,6 +182,7 @@ private struct ProviderEditorView: View {
                     }
                     if let modelError { Text(modelError).font(.caption).foregroundStyle(.red) }
                     Picker("Reasoning effort", selection: $provider.reasoningEffort) {
+                        Text("Server default").tag("")
                         Text("None").tag("none")
                         Text("Low").tag("low")
                         Text("Medium").tag("medium")

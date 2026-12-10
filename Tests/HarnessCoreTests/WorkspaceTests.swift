@@ -110,6 +110,23 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(histories[2].contains { $0.role == .tool && $0.content.contains("42") })
     }
 
+    func testRunnerKeepsResponsesItemsInHistoryAndPersistenceCallback() async throws {
+        let workspace = try WorkspaceService(root: temporaryRoot())
+        let recorder = RuntimeRecorder()
+        let output: [JSONValue] = [
+            .object(["type": .string("reasoning"), "encrypted_content": .string("opaque")]),
+            .object(["type": .string("function_call"), "call_id": .string("list"), "name": .string("list_files"), "arguments": .string("{}")])
+        ]
+        var response = ModelResponse(text: "", toolCalls: [ToolCall(id: "list", name: "list_files", arguments: "{}")])
+        response.responsesOutput = output
+        let script = RuntimeScript(responses: [response, ModelResponse(text: "Done")])
+        try await AgentRunner(completion: { _, _, messages, _ in await script.next(messages) }).run(provider: provider, apiKey: "", messages: [], workspace: workspace, mode: .agent, approve: { _ in false }, onEvent: { _ in }, onMessage: { await recorder.message($0) }, onChange: { _ in })
+        let histories = await script.histories
+        XCTAssertEqual(histories[1].first(where: { $0.role == .assistant })?.responsesOutput, output)
+        let snapshot = await recorder.snapshot()
+        XCTAssertEqual(snapshot.messages.first?.responsesOutput, output)
+    }
+
     func testAskDenialDoesNotWriteAndReportsToolResult() async throws {
         let workspace = try WorkspaceService(root: temporaryRoot())
         let recorder = RuntimeRecorder()
