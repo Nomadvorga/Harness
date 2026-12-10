@@ -22,7 +22,7 @@ struct SettingsView: View {
                                 .background(WorkspaceAppearance.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(provider.name).font(.body.weight(.medium)).foregroundStyle(.primary)
-                                Text("\(provider.kind.title) · \(provider.model)")
+                                Text("\(provider.kind.title) · \(provider.model) · UA: \(provider.userAgentPreset.title)")
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer()
@@ -46,7 +46,7 @@ struct SettingsView: View {
             } header: {
                 Text("Model providers")
             } footer: {
-                Text("Connect a compatible API or a local Ollama server. API keys are stored in the device Keychain.")
+                Text("Connect a compatible API or a local Ollama server. API keys are stored in the device Keychain. User-Agent presets change only this provider's HTTP header; use Custom for a server-specific string. They do not run the named apps.")
             }
 
             Section {
@@ -116,7 +116,7 @@ private struct ProviderEditorView: View {
     private var isValid: Bool {
         guard let url = URL(string: provider.baseURL), let host = url.host, !host.isEmpty,
               url.scheme == "https" || url.scheme == "http" else { return false }
-        return !provider.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !provider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !provider.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !provider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && provider.hasValidUserAgent
     }
 
     var body: some View {
@@ -133,6 +133,29 @@ private struct ProviderEditorView: View {
                     if provider.requiresAPIKey {
                         SecureField("API key", text: $apiKey)
                             .textContentType(.password).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    Picker("HTTP User-Agent", selection: Binding(
+                        get: { provider.userAgentPreset },
+                        set: { preset in
+                            if let value = preset.headerValue {
+                                provider.userAgent = value
+                            } else if provider.userAgentPreset != .custom {
+                                provider.userAgent = ""
+                            }
+                        }
+                    )) {
+                        ForEach(HTTPUserAgentPreset.allCases) { preset in
+                            Text(preset.title).tag(preset)
+                        }
+                    }
+                    if provider.userAgentPreset == .custom {
+                        TextField("User-Agent header value", text: Binding(
+                            get: { provider.userAgent ?? "" },
+                            set: { provider.userAgent = $0 }
+                        ))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Text("Sent as the HTTP User-Agent header on provider requests.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Section {

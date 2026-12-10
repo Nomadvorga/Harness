@@ -320,9 +320,14 @@ public struct ProviderClient: Sendable {
         guard !key.contains("\r"), !key.contains("\n") else {
             throw ProviderClientError.invalidConfiguration("The API key contains an invalid newline.")
         }
+        let userAgent = provider.effectiveUserAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard provider.hasValidUserAgent else {
+            throw ProviderClientError.invalidConfiguration("User-Agent must be 1–256 characters and must not contain control characters.")
+        }
         var request = URLRequest(url: url)
         request.httpMethod = body == nil ? "GET" : "POST"
         request.timeoutInterval = 120
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if provider.kind == .anthropic {
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
