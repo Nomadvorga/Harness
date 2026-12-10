@@ -31,6 +31,8 @@ jobs:
           swift --version
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Test trusted-host runtime
+        run: python3 -m unittest discover -s runtime/tests -v
       - name: Test core in Swift 5 language mode
         shell: bash
         run: |

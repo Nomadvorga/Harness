@@ -77,7 +77,7 @@ final class SubagentCoordinatorTests: XCTestCase {
         XCTAssertTrue(messages.contains { ($0["content"] as? String ?? "").contains("strictly read-only") })
         let tools = try XCTUnwrap(bodies.first?["tools"] as? [[String: Any]])
         let names = tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
-        XCTAssertEqual(Set(names), Set(["read_file", "list_files", "search_files", "glob", "grep", "list_skills", "skill"]))
+        XCTAssertEqual(Set(names), Set(["read_file", "list_files", "search_files", "glob", "grep", "list_skills", "skill", "skill_resource"]))
         let listing = try object(await coordinator.execute(name: "list_agents", arguments: [:]))
         XCTAssertEqual(listing["runs_used"], .number(1))
         XCTAssertEqual(listing["agents"], .array([.object(result)]))

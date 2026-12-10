@@ -184,6 +184,33 @@ final class AgentRunnerIntegrationTests: XCTestCase {
         XCTAssertEqual(snapshot.usages, [try XCTUnwrap(response.usage)])
         XCTAssertEqual(snapshot.events.last?.title, "Stopped")
     }
+    func testAskModeDeclinesRuntimeTransfersAndGitHubBeforeDispatch() async throws {
+        let names = ["bash", "python", "node", "runtime_write_file", "runtime_push_file", "runtime_pull_file", "github_commit", "github_create_branch", "github_create_pull_request"]
+        let fixture = RunnerIntegrationFixture(responses: [
+            ModelResponse(text: "", toolCalls: names.enumerated().map { ToolCall(id: "mutation-\($0.offset)", name: $0.element, arguments: "{}") }),
+            ModelResponse(text: "Declined")
+        ])
+        let runner = AgentRunner(completion: { _, _, history, tools in await fixture.complete(history, tools: tools) })
+        try await runner.run(provider: provider, apiKey: "", messages: [], workspace: workspace(), mode: .ask,
+                             extraTools: names.map(definition), executeExtra: { _, _ in
+            XCTFail("Declined mutations must never reach the executor"); return "unexpected"
+        }, approve: { _ in false }, onEvent: { _ in }, onMessage: { await fixture.message($0) }, onChange: { _ in })
+        let snapshot = await fixture.snapshot()
+        let results = snapshot.messages.filter { $0.role == .tool }
+        XCTAssertEqual(results.count, names.count)
+        XCTAssertTrue(results.allSatisfy { $0.content.contains("User denied") })
+    }
+
+    func testReadOnlyRemovesExecutionAndExternalMutations() async throws {
+        let names = Array(AgentRunner.mutatingToolNames).sorted()
+        let fixture = RunnerIntegrationFixture(responses: [ModelResponse(text: "Done")])
+        let runner = AgentRunner(completion: { _, _, history, tools in await fixture.complete(history, tools: tools) })
+        try await runner.run(provider: provider, apiKey: "", messages: [], workspace: workspace(), mode: .agent, readOnly: true,
+                             extraTools: names.filter { $0 != "write_file" }.map(definition),
+                             approve: { _ in false }, onEvent: { _ in }, onMessage: { _ in }, onChange: { _ in })
+        let snapshot = await fixture.snapshot()
+        XCTAssertTrue(snapshot.toolNames.allSatisfy { Set($0).isDisjoint(with: AgentRunner.mutatingToolNames) })
+    }
 }
 
 private enum RunnerIntegrationError: Error { case preparation, collection }

@@ -12,6 +12,9 @@ struct SettingsView: View {
     @State private var editingProvider: ProviderConfig?
     @State private var githubToken = ""
     @State private var connecting = false
+    @State private var runtimeURL = ""
+    @State private var runtimeToken = ""
+    @State private var connectingRuntime = false
     @State private var providerToDelete: ProviderConfig?
 
     var body: some View {
@@ -66,7 +69,7 @@ struct SettingsView: View {
                 Toggle("Subagents", isOn: $subagentsEnabled)
                 Toggle("Web fetch tool", isOn: $webEnabled)
             } header: { Text("Agent") } footer: {
-                Text("Ask requests approval before workspace changes. Agent permits workspace changes. Subagents run focused tasks with their own history; web fetch allows reading public HTTP and HTTPS pages.")
+                Text("Ask requests approval before file writes, command execution and GitHub changes. Agent permits these actions within your task. Subagents run focused read-only tasks with their own history.")
             }
             .disabled(store.isRunning)
             .listRowBackground(appearance.surface)
@@ -116,14 +119,45 @@ struct SettingsView: View {
             } header: {
                 Text("GitHub")
             } footer: {
-                Text("Use a token with access to the repositories you want to browse. Publishing requires repository contents and pull request write permissions.")
+                Text("The agent can browse repositories, create branches and pull requests, and commit workspace files to a requested branch, including main. Contents write permission is required for commits; pull request write permission is required for PRs.")
+            }
+            .disabled(store.isRunning)
+            .listRowBackground(appearance.surface)
+
+            Section {
+                if store.runtimeConnected {
+                    Label("Runtime connected", systemImage: "checkmark.circle.fill")
+                    Text(store.runtimeEndpoint).font(.caption).textSelection(.enabled)
+                    DisclosureGroup("Host capabilities") {
+                        Text(store.runtimeInfo).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    Button("Disconnect runtime", role: .destructive) { store.disconnectRuntime() }
+                } else {
+                    TextField("Runtime URL (https://runtime.example)", text: $runtimeURL)
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("Runtime access token", text: $runtimeToken)
+                        .textContentType(.password).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button {
+                        Task {
+                            connectingRuntime = true
+                            await store.connectRuntime(endpoint: runtimeURL, token: runtimeToken)
+                            if store.runtimeConnected { runtimeToken = "" }
+                            connectingRuntime = false
+                        }
+                    } label: {
+                        HStack { Text("Connect runtime"); Spacer(); if connectingRuntime { ProgressView() } }
+                    }
+                    .disabled(connectingRuntime || runtimeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || runtimeToken.isEmpty)
+                }
+            } header: { Text("Command runtime") } footer: {
+                Text("Connect the Harness runtime running on your computer or server to enable shell, Python and Node. Commands and runtime files live on that host. Use the file transfer tools to copy text files between it and this device. Stop cancels waiting; a command may continue until its timeout. Use HTTPS outside a trusted local network. The access token stays in Keychain.")
             }
             .disabled(store.isRunning)
             .listRowBackground(appearance.surface)
 
             Section("Workspace") {
-                LabeledContent("Execution", value: "On-device workspace")
-                Text("Agent mode can inspect and edit imported files. Review file changes before publishing a pull request.")
+                LabeledContent("Files", value: "On-device workspace")
+                Text("The agent can edit imported files and, when GitHub is connected, commit selected files to the branch you request. Remote files require an explicit transfer.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             .listRowBackground(appearance.surface)
@@ -133,6 +167,7 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("Settings")
+        .task { runtimeURL = store.runtimeEndpoint }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         .sheet(item: $editingProvider) { ProviderEditorView(store: store, provider: $0) }

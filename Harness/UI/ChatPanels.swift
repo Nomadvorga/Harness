@@ -77,13 +77,15 @@ struct ChatPanelView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             Label(skill.displayName, systemImage: "sparkles").font(.headline)
+                            Text(BuiltInSkills.contains(skill) ? "Built-in · Harness adaptation" : "Workspace skill")
+                                .font(.caption).foregroundStyle(appearance.accent)
                             Text(skill.description).font(.subheadline).foregroundStyle(.secondary)
                         }.padding(.vertical, 4)
                     }
                     .listRowBackground(appearance.surface)
                 }
             } footer: {
-                Text("Skills are instructions discovered in your workspace. Open a skill to read its document.")
+                Text("Six built-in Harness adaptations include reference material and dependency notes. Workspace skills can override their IDs.")
             }
         }
         .refreshable { await store.refreshCatalogs() }
@@ -283,6 +285,11 @@ private struct WorkspaceSkillDetailView: View {
                 if let document {
                     Text(document).font(.body.monospaced()).textSelection(.enabled)
                 }
+                if BuiltInSkills.contains(skill), let resources = try? BuiltInSkills.resources(name: skill.name) {
+                    ForEach(resources.filter { $0 != "SKILL.md" }, id: \.self) { path in
+                        NavigationLink(path) { SkillResourceView(store: store, name: skill.name, path: path) }
+                    }
+                }
                 if loading {
                     ProgressView("Loading skill…")
                 } else if document == nil {
@@ -304,6 +311,35 @@ private struct WorkspaceSkillDetailView: View {
         defer { loading = false }
         if let page = await store.loadSkill(skill.name, offset: append ? nextOffset ?? 0 : 0) {
             document = (append ? document ?? "" : "") + page.content
+            nextOffset = page.next_offset
+        }
+    }
+}
+
+@MainActor
+private struct SkillResourceView: View {
+    @Bindable var store: AppStore
+    let name: String
+    let path: String
+    @State private var content = ""
+    @State private var nextOffset: Int?
+    @State private var loading = false
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(content).font(.body.monospaced()).textSelection(.enabled)
+                if loading { ProgressView() }
+                if nextOffset != nil { Button("Load more") { Task { await load() } }.disabled(loading) }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
+        }
+        .navigationTitle((path as NSString).lastPathComponent)
+        .task { if content.isEmpty { await load() } }
+    }
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        if let page = await store.loadSkillResource(name, path: path, offset: nextOffset ?? 0) {
+            content += page.content
             nextOffset = page.next_offset
         }
     }

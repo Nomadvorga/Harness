@@ -254,7 +254,7 @@ public actor SubagentCoordinator {
             try Task.checkCancellation()
             await forward(AgentEvent(title: "Subagent started", kind: .tool), id: id, generation: generation)
             // Only these local read operations are exposed: no web, mutation or delegation.
-            let allowedNames: Set<String> = ["glob", "grep", "list_skills", "skill"]
+            let allowedNames: Set<String> = ["glob", "grep", "list_skills", "skill", "skill_resource"]
             let readTools = ExtendedToolExecutor.definitions.filter { allowedNames.contains($0.name) }
             let executor = ExtendedToolExecutor(workspace: workspace)
             try await AgentRunner(client: client).run(

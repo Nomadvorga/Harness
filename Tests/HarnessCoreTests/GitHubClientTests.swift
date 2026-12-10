@@ -18,6 +18,10 @@ final class GitHubClientTests: XCTestCase {
     }
 
     private func makeClient(token: String = "test-pat", handler: @escaping (URLRequest) throws -> GitHubURLProtocol.Stub) -> GitHubClient {
+        GitHubClient(token: token, session: makeSession(handler: handler))
+    }
+
+    private func makeSession(handler: @escaping (URLRequest) throws -> GitHubURLProtocol.Stub) -> URLSession {
         let id = GitHubURLProtocol.register(handler)
         registrations.append(id)
         let configuration = URLSessionConfiguration.ephemeral
@@ -25,7 +29,7 @@ final class GitHubClientTests: XCTestCase {
         configuration.httpAdditionalHeaders = ["X-Harness-Test-ID": id]
         let session = URLSession(configuration: configuration)
         sessions.append(session)
-        return GitHubClient(token: token, session: session)
+        return session
     }
 
     private func body(_ request: URLRequest) throws -> [String: Any] {
@@ -357,16 +361,17 @@ final class GitHubClientTests: XCTestCase {
     }
 }
 
-private final class GitHubURLProtocol: URLProtocol, @unchecked Sendable {
+final class GitHubURLProtocol: URLProtocol, @unchecked Sendable {
     struct Stub {
         let data: Data
         let status: Int
         let headers: [String: String]
-        init(data: Data, status: Int = 200, headers: [String: String] = [:]) {
-            self.data = data; self.status = status; self.headers = headers
+        let redirect: URL?
+        init(data: Data, status: Int = 200, headers: [String: String] = [:], redirect: URL? = nil) {
+            self.data = data; self.status = status; self.headers = headers; self.redirect = redirect
         }
-        init(json: String, status: Int = 200, headers: [String: String] = [:]) {
-            self.init(data: Data(json.utf8), status: status, headers: headers)
+        init(json: String, status: Int = 200, headers: [String: String] = [:], redirect: URL? = nil) {
+            self.init(data: Data(json.utf8), status: status, headers: headers, redirect: redirect)
         }
     }
     private static let lock = NSLock()
@@ -397,6 +402,12 @@ private final class GitHubURLProtocol: URLProtocol, @unchecked Sendable {
             let stub = try handler(request)
             let response = try XCTUnwrap(HTTPURLResponse(url: XCTUnwrap(request.url), statusCode: stub.status,
                                                         httpVersion: "HTTP/1.1", headerFields: stub.headers))
+            if let destination = stub.redirect {
+                var redirected = request
+                redirected.url = destination
+                client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+                return
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: stub.data)
             client?.urlProtocolDidFinishLoading(self)

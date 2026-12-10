@@ -23,6 +23,10 @@ final class AppStore {
     var githubConnected = false
     var githubLogin = ""
     var githubRepositories: [GitHubRepository] = []
+    var runtimeEndpoint = ""
+    var runtimeConnected = false
+    var runtimeInfo = ""
+    private var runtimeToken = ""
     var draftAttachments: [MessageAttachment] = []
     var commandOutput: String?
     var requestModelPicker = false
@@ -59,7 +63,10 @@ final class AppStore {
     var allowsSubagents: Bool { UserDefaults.standard.object(forKey: "harness.subagents") as? Bool ?? true }
     var allowsWeb: Bool { UserDefaults.standard.object(forKey: "harness.web") as? Bool ?? true }
     var availableTools: [ToolDefinition] {
-        AgentRunner.tools + ExtendedToolExecutor.definitions.filter { allowsWeb || $0.name != "web_fetch" } + (allowsSubagents ? SubagentCoordinator.definitions : [])
+        AgentRunner.tools + ExtendedToolExecutor.definitions.filter { allowsWeb || $0.name != "web_fetch" }
+            + (allowsSubagents ? SubagentCoordinator.definitions : [])
+            + (githubConnected ? GitHubToolExecutor.definitions : [])
+            + (runtimeConnected ? RuntimeClient.definitions + RuntimeWorkspaceBridge.definitions : [])
     }
 
     private let secretStore = SecretStore()
@@ -111,7 +118,11 @@ final class AppStore {
             githubToken = token
             Task { await loadGitHubRepositories() }
         }
-        Task { await refreshFiles() }
+        runtimeEndpoint = UserDefaults.standard.string(forKey: "harness.runtimeEndpoint") ?? ""
+        if !runtimeEndpoint.isEmpty, let token = try? secretStore.get("runtime"), !token.isEmpty {
+            Task { await connectRuntime(endpoint: runtimeEndpoint, token: token) }
+        }
+        Task { await refreshFiles(); await refreshCatalogs() }
     }
 
     func newConversation() {
@@ -215,6 +226,11 @@ final class AppStore {
             onEvent: { event in await self.receiveEvent(event, conversationID: id, runID: runID) },
             onUsage: { usage in await self.receiveUsage(usage, provider: provider, conversationID: id, runID: runID) },
             onSnapshot: { snapshot in await self.receiveChild(snapshot, conversationID: id, runID: runID) })
+        let githubExecutor = githubConnected ? GitHubToolExecutor(token: githubToken, workspace: workspace) : nil
+        let runtimeClient = runtimeConnected ? RuntimeClient(configuration: RuntimeConfiguration(endpoint: runtimeEndpoint), token: runtimeToken) : nil
+        let runtimeBridge = runtimeClient.map { client in
+            RuntimeWorkspaceBridge(workspace: workspace, runtime: client, onChange: { change in await self.appendChange(change) })
+        }
         toolExecutor = executor
         subagents = coordinator
         let extraTools = availableTools.filter { definition in !AgentRunner.tools.contains { $0.name == definition.name } }
@@ -226,6 +242,15 @@ final class AppStore {
                     executeExtra: { name, arguments in
                         if SubagentCoordinator.definitions.contains(where: { $0.name == name }) {
                             return try await coordinator.execute(name: name, arguments: arguments)
+                        }
+                        if let githubExecutor, GitHubToolExecutor.definitions.contains(where: { $0.name == name }) {
+                            return try await githubExecutor.execute(name: name, arguments: arguments)
+                        }
+                        if let runtimeBridge, RuntimeWorkspaceBridge.definitions.contains(where: { $0.name == name }) {
+                            return try await runtimeBridge.execute(name: name, arguments: arguments)
+                        }
+                        if let runtimeClient, RuntimeClient.definitions.contains(where: { $0.name == name }) {
+                            return try await runtimeClient.execute(name: name, arguments: arguments)
                         }
                         return try await executor.execute(name: name, arguments: arguments)
                     },
@@ -339,6 +364,12 @@ final class AppStore {
     func loadSkill(_ name: String, offset: Int = 0) async -> SkillDocumentPage? {
         do {
             let json = try await ExtendedToolExecutor(workspace: workspace).execute(name: "skill", arguments: ["name": .string(name), "offset": .number(Double(offset))])
+            return try JSONDecoder().decode(SkillDocumentPage.self, from: Data(json.utf8))
+        } catch { errorMessage = error.localizedDescription; return nil }
+    }
+    func loadSkillResource(_ name: String, path: String, offset: Int = 0) async -> SkillDocumentPage? {
+        do {
+            let json = try await ExtendedToolExecutor(workspace: workspace).execute(name: "skill_resource", arguments: ["name": .string(name), "path": .string(path), "offset": .number(Double(offset))])
             return try JSONDecoder().decode(SkillDocumentPage.self, from: Data(json.utf8))
         } catch { errorMessage = error.localizedDescription; return nil }
     }
@@ -509,6 +540,32 @@ final class AppStore {
     func exportFile(_ path: String) async -> URL? {
         do { return try await workspace.exportURL(path: path) }
         catch { errorMessage = "Export failed: \(error.localizedDescription)"; return nil }
+    }
+
+    func connectRuntime(endpoint: String, token: String) async {
+        guard !isRunning else { return }
+        let endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let client = RuntimeClient(configuration: RuntimeConfiguration(endpoint: endpoint), token: token)
+            let info = try await client.execute(name: "runtime_info", arguments: [:])
+            try secretStore.set(token, for: "runtime")
+            UserDefaults.standard.set(endpoint, forKey: "harness.runtimeEndpoint")
+            runtimeEndpoint = endpoint
+            runtimeToken = token
+            runtimeInfo = info
+            runtimeConnected = true
+            status = "Runtime connected"
+        } catch {
+            runtimeConnected = false
+            errorMessage = "Runtime connection failed: \(error.localizedDescription)"
+        }
+    }
+    func disconnectRuntime() {
+        guard !isRunning else { return }
+        try? secretStore.remove("runtime")
+        UserDefaults.standard.removeObject(forKey: "harness.runtimeEndpoint")
+        runtimeToken = ""; runtimeEndpoint = ""; runtimeInfo = ""; runtimeConnected = false
     }
 
     func connectGitHub(token: String) async {

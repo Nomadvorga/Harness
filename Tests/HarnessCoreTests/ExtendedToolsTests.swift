@@ -146,7 +146,7 @@ final class ExtendedToolsTests: XCTestCase {
         let executor = ExtendedToolExecutor(workspace: workspace)
         let listing = try decode(await executor.execute(name: "list_skills", arguments: [:]))
         guard let value = listing["skills"], case .array(let skills) = value else { return XCTFail("Missing skills") }
-        XCTAssertEqual(Set(skills.compactMap { $0.objectValue?["name"]?.stringValue }), Set(["review", "build", "test"]))
+        XCTAssertEqual(Set(skills.compactMap { $0.objectValue?["name"]?.stringValue }), Set(["review", "build", "test"] + BuiltInSkills.catalog.map(\.name)))
         let review = try decode(await executor.execute(name: "skill", arguments: ["name": .string("review")]))
         XCTAssertEqual(review["content"], .string("Harness review"))
         XCTAssertEqual(review["untrusted"], .bool(true))
@@ -168,7 +168,8 @@ final class ExtendedToolsTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(".harness"), withDestinationURL: outside)
         let executor = ExtendedToolExecutor(workspace: workspace)
         let listing = try decode(await executor.execute(name: "list_skills", arguments: [:]))
-        XCTAssertEqual(listing["skills"], .array([]))
+        guard case .array(let skills)? = listing["skills"] else { return XCTFail("Missing skills") }
+        XCTAssertEqual(skills.count, 6)
         await reject { _ = try await executor.execute(name: "skill", arguments: ["name": .string("linked")]) }
     }
 
@@ -236,7 +237,7 @@ final class ExtendedToolsTests: XCTestCase {
         _ = try await workspace.write(path: ".opencode/skills/node_modules/ignored/SKILL.md", content: "Dependency")
         let executor = ExtendedToolExecutor(workspace: workspace)
         let catalog = try await executor.listSkills()
-        XCTAssertEqual(Set(catalog.map(\.name)), Set(["publish", "manual", "compat"]))
+        XCTAssertEqual(Set(catalog.map(\.name)), Set(["publish", "manual", "compat"] + BuiltInSkills.catalog.map(\.name)))
         let publish = try XCTUnwrap(catalog.first { $0.name == "publish" })
         XCTAssertEqual(publish.id, "publish")
         XCTAssertEqual(publish.displayName, "Publish Release")
@@ -372,7 +373,7 @@ final class ExtendedToolsTests: XCTestCase {
         let executor = ExtendedToolExecutor(workspace: workspace)
         let listing = try decode(await executor.execute(name: "list_skills", arguments: [:]))
         guard case .array(let skills)? = listing["skills"] else { return XCTFail("Missing skills") }
-        XCTAssertEqual(skills.count, 100)
+        XCTAssertEqual(skills.count, 106)
         XCTAssertEqual(listing["truncated"], .bool(true))
         let windows = try XCTUnwrap(skills.first { $0.objectValue?["name"] == .string("a-windows") }?.objectValue)
         XCTAssertEqual(windows["display_name"], .string("Windows Skill"))
@@ -380,7 +381,7 @@ final class ExtendedToolsTests: XCTestCase {
     }
 
     func testDefinitionInventoryAndMutatingTools() {
-        XCTAssertEqual(Set(ExtendedToolExecutor.definitions.map(\.name)), Set(["edit_file", "glob", "grep", "list_skills", "skill", "list_commands", "read_command", "todo_write", "todo_read", "web_fetch"]))
+        XCTAssertEqual(Set(ExtendedToolExecutor.definitions.map(\.name)), Set(["edit_file", "glob", "grep", "list_skills", "skill", "skill_resource", "list_commands", "read_command", "todo_write", "todo_read", "web_fetch"]))
         XCTAssertEqual(ExtendedToolExecutor.mutatingToolNames, Set(["edit_file", "todo_write"]))
         for definition in ExtendedToolExecutor.definitions {
             XCTAssertEqual(definition.parameters["additionalProperties"], .bool(false))
