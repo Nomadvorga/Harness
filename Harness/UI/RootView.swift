@@ -5,6 +5,7 @@ import HarnessCore
 struct RootView: View {
     @Bindable var store: AppStore
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+    @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
     @State private var showSettings = false
     @State private var showWorkspace = false
     @State private var showChanges = false
@@ -13,7 +14,7 @@ struct RootView: View {
     @FocusState private var composerFocused: Bool
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView(columnVisibility: $columnVisibility, preferredCompactColumn: $preferredCompactColumn) {
             sidebar
         } detail: {
             transcript
@@ -53,18 +54,23 @@ struct RootView: View {
             Section {
                 Button {
                     store.newConversation()
-                    columnVisibility = .detailOnly
+                    preferredCompactColumn = .detail
                 } label: {
                     Label("New thread", systemImage: "square.and.pencil")
                         .font(.body.weight(.medium))
                 }
-                Button { showWorkspace = true } label: { Label("Workspace", systemImage: "folder") }
+                NavigationLink {
+                    WorkspaceView(store: store)
+                } label: {
+                    Label("Workspace", systemImage: "folder")
+                }
+                .accessibilityIdentifier("sidebar-workspace")
             }
             Section("Threads") {
                 ForEach(store.conversations.sorted { $0.updatedAt > $1.updatedAt }) { conversation in
                     Button {
                         store.selectConversation(conversation.id)
-                        columnVisibility = .detailOnly
+                        preferredCompactColumn = .detail
                     } label: {
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: "bubble.left").padding(.top, 3).foregroundStyle(.secondary)
