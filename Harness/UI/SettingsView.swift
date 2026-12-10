@@ -5,6 +5,10 @@ import HarnessCore
 struct SettingsView: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.workspaceAppearance) private var appearance
+    @AppStorage("harness.maxSteps") private var maximumSteps = 32
+    @AppStorage("harness.subagents") private var subagentsEnabled = true
+    @AppStorage("harness.web") private var webEnabled = true
     @State private var editingProvider: ProviderConfig?
     @State private var githubToken = ""
     @State private var connecting = false
@@ -14,12 +18,12 @@ struct SettingsView: View {
         Form {
             Section {
                 ForEach(store.providers) { provider in
-                    Button { editingProvider = provider } label: {
+                    Button { if !store.isRunning { editingProvider = provider } } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "server.rack")
-                                .foregroundStyle(WorkspaceAppearance.accent)
+                                .foregroundStyle(appearance.accent)
                                 .frame(width: 36, height: 36)
-                                .background(WorkspaceAppearance.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                                .background(appearance.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(provider.name).font(.body.weight(.medium)).foregroundStyle(.primary)
                                 Text("\(provider.kind.title) · \(provider.model) · UA: \(provider.userAgentPreset.title)")
@@ -27,13 +31,13 @@ struct SettingsView: View {
                             }
                             Spacer()
                             if store.selectedProviderID == provider.id {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(WorkspaceAppearance.accent)
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(appearance.accent)
                             }
                             Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                         }.padding(.vertical, 4)
                     }
                     .contextMenu {
-                        Button("Use provider", systemImage: "checkmark.circle") { store.selectedProviderID = provider.id }
+                        Button("Use provider", systemImage: "checkmark.circle") { if !store.isRunning { store.selectedProviderID = provider.id } }
                         Button("Delete provider", systemImage: "trash", role: .destructive) { providerToDelete = provider }
                     }
                     .swipeActions {
@@ -41,6 +45,7 @@ struct SettingsView: View {
                     }
                 }
                 Button {
+                    guard !store.isRunning else { return }
                     editingProvider = ProviderConfig(name: "", kind: .openAIChat, baseURL: "https://api.openai.com/v1", model: "")
                 } label: { Label("Add provider", systemImage: "plus.circle") }
             } header: {
@@ -48,11 +53,43 @@ struct SettingsView: View {
             } footer: {
                 Text("Connect a compatible API or a local Ollama server. API keys are stored in the device Keychain. User-Agent presets change only this provider's HTTP header; use Custom for a server-specific string. They do not run the named apps.")
             }
+            .disabled(store.isRunning)
+            .listRowBackground(appearance.surface)
+
+            Section {
+                Picker("Agent mode", selection: $store.mode) {
+                    ForEach(AgentMode.allCases) { Text($0.title).tag($0) }
+                }
+                Stepper("Maximum steps: \(min(64, max(1, maximumSteps)))", value: Binding(
+                    get: { min(64, max(1, maximumSteps)) }, set: { maximumSteps = $0 }
+                ), in: 1...64)
+                Toggle("Subagents", isOn: $subagentsEnabled)
+                Toggle("Web fetch tool", isOn: $webEnabled)
+            } header: { Text("Agent") } footer: {
+                Text("Ask requests approval before workspace changes. Agent permits workspace changes. Subagents run focused tasks with their own history; web fetch allows reading public HTTP and HTTPS pages.")
+            }
+            .disabled(store.isRunning)
+            .listRowBackground(appearance.surface)
+
+            Section {
+                NavigationLink { ContextPolicySettingsView(store: store) } label: {
+                    Label("Context and auto-compaction", systemImage: "arrow.triangle.2.circlepath")
+                }
+                if let provider = store.selectedProvider {
+                    NavigationLink { ModelPricingSettingsView(store: store, provider: provider) } label: {
+                        Label("Model pricing", systemImage: "dollarsign.circle")
+                    }
+                }
+                NavigationLink { AppearanceSettingsView() } label: {
+                    Label("Appearance", systemImage: "paintpalette")
+                }
+            }
+            .listRowBackground(appearance.surface)
 
             Section {
                 if store.githubConnected {
                     HStack(spacing: 12) {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(WorkspaceAppearance.accent)
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(appearance.accent)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(store.githubLogin).font(.body.weight(.medium))
                             Text("GitHub connected").font(.caption).foregroundStyle(.secondary)
@@ -81,11 +118,18 @@ struct SettingsView: View {
             } footer: {
                 Text("Use a token with access to the repositories you want to browse. Publishing requires repository contents and pull request write permissions.")
             }
+            .disabled(store.isRunning)
+            .listRowBackground(appearance.surface)
 
             Section("Workspace") {
                 LabeledContent("Execution", value: "On-device workspace")
                 Text("Agent mode can inspect and edit imported files. Review file changes before publishing a pull request.")
                     .font(.footnote).foregroundStyle(.secondary)
+            }
+            .listRowBackground(appearance.surface)
+            if store.isRunning {
+                Section { Text("Stop the current run before changing provider or agent settings.").font(.footnote).foregroundStyle(.secondary) }
+                    .listRowBackground(appearance.surface)
             }
         }
         .navigationTitle("Settings")
@@ -94,11 +138,13 @@ struct SettingsView: View {
         .sheet(item: $editingProvider) { ProviderEditorView(store: store, provider: $0) }
         .confirmationDialog("Delete provider?", isPresented: Binding(get: { providerToDelete != nil }, set: { if !$0 { providerToDelete = nil } }), titleVisibility: .visible) {
             Button("Delete provider", role: .destructive) {
-                if let providerToDelete { store.deleteProvider(providerToDelete.id) }
+                if !store.isRunning, let providerToDelete { store.deleteProvider(providerToDelete.id) }
                 providerToDelete = nil
             }
         } message: { Text("The saved provider configuration and API key will be removed.") }
-        .tint(WorkspaceAppearance.accent)
+        .scrollContentBackground(.hidden)
+        .background(appearance.canvas)
+        .tint(appearance.accent)
     }
 }
 
@@ -106,6 +152,7 @@ struct SettingsView: View {
 private struct ProviderEditorView: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.workspaceAppearance) private var appearance
     @State var provider: ProviderConfig
     @State private var apiKey = ""
     @State private var models: [String] = []
@@ -184,9 +231,11 @@ private struct ProviderEditorView: View {
                     Picker("Reasoning effort", selection: $provider.reasoningEffort) {
                         Text("Server default").tag("")
                         Text("None").tag("none")
+                        Text("Minimal").tag("minimal")
                         Text("Low").tag("low")
                         Text("Medium").tag("medium")
                         Text("High").tag("high")
+                        Text("Extra high").tag("xhigh")
                     }
                 } header: {
                     Text("Model")
@@ -194,18 +243,27 @@ private struct ProviderEditorView: View {
                     Text("Enter a model ID directly when the server does not support model discovery. Reasoning effort applies when the provider supports it.")
                 }
             }
+            .disabled(store.isRunning)
+            .scrollContentBackground(.hidden)
+            .background(appearance.canvas)
+            .tint(appearance.accent)
             .navigationTitle(store.providers.contains(where: { $0.id == provider.id }) ? "Edit provider" : "Add provider")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        guard !store.isRunning else { return }
                         provider.name = provider.name.trimmingCharacters(in: .whitespacesAndNewlines)
                         provider.baseURL = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
                         provider.model = provider.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let saved = store.providers.first(where: { $0.id == provider.id }),
+                           saved.model != provider.model || saved.kind != provider.kind {
+                            provider.pricing = nil
+                        }
                         store.saveProvider(provider, apiKey: apiKey)
                         dismiss()
-                    }.disabled(!isValid)
+                    }.disabled(!isValid || store.isRunning)
                 }
             }
             .onAppear {
@@ -232,9 +290,201 @@ private struct ProviderEditorView: View {
     }
 
     private func refreshModels() async {
+        guard !store.isRunning else { return }
         loadingModels = true; modelError = nil
         defer { loadingModels = false }
         do { models = Array(Set(try await store.refreshModels(provider, apiKey: apiKey))).sorted() }
         catch { modelError = error.localizedDescription }
+    }
+}
+
+/// Shared destination used by Settings and the chat context panel.
+@MainActor
+struct ContextPolicySettingsView: View {
+    @Bindable var store: AppStore
+    @Environment(\.workspaceAppearance) private var appearance
+    @State private var contextWindowText = ""
+
+    private var policy: ContextPolicy { store.contextPolicy }
+    private var unavailable: Bool { store.isRunning || store.selectedProvider == nil }
+    private var editedContextWindow: Int? {
+        guard let value = Int(contextWindowText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (1_024...2_000_000).contains(value) else { return nil }
+        return value
+    }
+
+    var body: some View {
+        Form {
+            if let provider = store.selectedProvider {
+                Section {
+                    LabeledContent("Provider", value: provider.name)
+                    LabeledContent("Model", value: provider.model)
+                }
+                .listRowBackground(appearance.surface)
+            }
+            Section {
+                TextField("Context window (tokens)", text: $contextWindowText)
+                    .keyboardType(.numberPad)
+                    .onSubmit { applyContextWindow() }
+                if editedContextWindow != policy.effectiveContextWindow {
+                    Button("Apply context window") { applyContextWindow() }
+                        .disabled(editedContextWindow == nil)
+                    if editedContextWindow == nil {
+                        Text("Enter a whole number from 1,024 to 2,000,000.").font(.caption).foregroundStyle(.red)
+                    }
+                }
+                Toggle("Auto-compact context", isOn: Binding(get: { policy.autoCompact }, set: { value in
+                    guard !unavailable else { return }
+                    var updated = policy
+                    updated.autoCompact = value
+                    store.updateContextPolicy(updated)
+                }))
+                Stepper("Threshold: \(policy.effectiveThresholdPercent)%", value: integerBinding(\.thresholdPercent, range: 1...100), in: 1...100)
+                LabeledContent("Compact at", value: "\(UsageFormatting.tokens(policy.compactionThresholdTokens)) tokens")
+                Stepper("Keep recent messages: \(policy.effectiveKeepRecentMessages)", value: integerBinding(\.keepRecentMessages, range: 1...1_000), in: 1...1_000)
+            } header: { Text("Context policy") } footer: {
+                Text("Set the context window supported by your model (1,024–2,000,000 tokens). Automatic compaction summarizes older turns at the configured threshold. Complete tool calls and results stay together, and the visible conversation is preserved. Summary requests use your provider and can incur charges.")
+            }
+            .disabled(unavailable)
+            .listRowBackground(appearance.surface)
+            Section {
+                Button("Restore context defaults", systemImage: "arrow.counterclockwise") {
+                    guard !unavailable else { return }
+                    store.updateContextPolicy(ContextPolicy())
+                    contextWindowText = String(ContextPolicy().effectiveContextWindow)
+                }
+                .disabled(unavailable)
+                if store.selectedProvider == nil {
+                    Text("Add a model provider in Settings to configure context.").foregroundStyle(.secondary)
+                } else if store.isRunning {
+                    Text("Stop the current run to change its context policy.").foregroundStyle(.secondary)
+                }
+            }
+            .listRowBackground(appearance.surface)
+        }
+        .navigationTitle("Context and compaction")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollContentBackground(.hidden)
+        .background(appearance.canvas)
+        .tint(appearance.accent)
+        .onAppear { contextWindowText = String(policy.effectiveContextWindow) }
+        .onChange(of: store.selectedProviderID) { _, _ in contextWindowText = String(policy.effectiveContextWindow) }
+    }
+
+    private func applyContextWindow() {
+        guard !unavailable, let value = editedContextWindow else { return }
+        var updated = policy
+        updated.contextWindow = value
+        store.updateContextPolicy(updated)
+        contextWindowText = String(value)
+    }
+
+    private func integerBinding(_ keyPath: WritableKeyPath<ContextPolicy, Int>, range: ClosedRange<Int>) -> Binding<Int> {
+        Binding(get: { min(range.upperBound, max(range.lowerBound, policy[keyPath: keyPath])) }, set: { value in
+            guard !unavailable else { return }
+            var updated = policy
+            updated[keyPath: keyPath] = min(range.upperBound, max(range.lowerBound, value))
+            store.updateContextPolicy(updated)
+        })
+    }
+}
+
+@MainActor
+private struct ModelPricingSettingsView: View {
+    @Bindable var store: AppStore
+    let provider: ProviderConfig
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.workspaceAppearance) private var appearance
+    @State private var enabled = false
+    @State private var inputRate = "0"
+    @State private var outputRate = "0"
+    @State private var cacheRate = "0"
+    @State private var initialized = false
+
+    private var currentProvider: ProviderConfig? {
+        store.providers.first { $0.id == provider.id && $0.model == provider.model && $0.kind == provider.kind }
+    }
+    private var pricing: ModelPricing? {
+        guard let input = rate(inputRate), let output = rate(outputRate), let cache = rate(cacheRate) else { return nil }
+        return ModelPricing(inputPerMillion: input, outputPerMillion: output, cachedInputPerMillion: cache)
+    }
+    private var canSave: Bool { !store.isRunning && currentProvider != nil && (!enabled || pricing != nil) }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Provider", value: provider.name)
+                LabeledContent("Model", value: provider.model)
+                Toggle("Configure pricing", isOn: $enabled)
+            }
+            .listRowBackground(appearance.surface)
+            if enabled {
+                Section {
+                    rateField("Input", text: $inputRate)
+                    rateField("Output (includes reasoning)", text: $outputRate)
+                    rateField("Cached input", text: $cacheRate)
+                    if pricing == nil {
+                        Text("Enter a finite, nonnegative number for each rate.").font(.caption).foregroundStyle(.red)
+                    }
+                } header: { Text("USD per million tokens") } footer: {
+                    Text("Enter rates for this model from your provider. Cached input replaces regular input charges; reasoning is already included in output. Cache creation uses the regular input rate. Estimates exclude taxes, tool charges, and separate cache-write surcharges.")
+                }
+                .listRowBackground(appearance.surface)
+            } else {
+                Section {
+                    Text("Without configured pricing, token usage is tracked and cost remains unknown. A zero rate explicitly marks those tokens as free.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(appearance.surface)
+            }
+            if currentProvider == nil {
+                Section { Text("This provider or its model changed. Reopen pricing settings for the current model.").foregroundStyle(.secondary) }
+                    .listRowBackground(appearance.surface)
+            }
+        }
+        .disabled(store.isRunning)
+        .navigationTitle("Model pricing")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollContentBackground(.hidden)
+        .background(appearance.canvas)
+        .tint(appearance.accent)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") {
+                    guard canSave, var updated = currentProvider else { return }
+                    updated.pricing = enabled ? pricing : nil
+                    store.saveProvider(updated, apiKey: store.providerAPIKey(updated.id))
+                    dismiss()
+                }
+                .disabled(!canSave)
+            }
+        }
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            enabled = provider.pricing != nil
+            if let pricing = provider.pricing {
+                inputRate = String(pricing.inputPerMillion)
+                outputRate = String(pricing.outputPerMillion)
+                cacheRate = String(pricing.cachedInputPerMillion)
+            }
+        }
+    }
+
+    private func rateField(_ title: String, text: Binding<String>) -> some View {
+        LabeledContent(title) {
+            TextField("0", text: text)
+                .keyboardType(.decimalPad)
+                .multilineTextAlignment(.trailing)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityLabel(title + " rate in USD per million tokens")
+        }
+    }
+
+    private func rate(_ text: String) -> Double? {
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(normalized), value.isFinite, value >= 0 else { return nil }
+        return value
     }
 }

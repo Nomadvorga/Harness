@@ -130,6 +130,16 @@ public actor WorkspaceService {
         return FileChange(path: parts.joined(separator: "/"), before: before, after: content)
     }
 
+    /// Compares and writes within one actor turn, so another workspace operation cannot
+    /// replace the file between an editor's stale-snapshot check and its atomic write.
+    public func compareAndWrite(path: String, expected: String, content: String) throws -> FileChange {
+        let current = try read(path: path)
+        guard current.utf8.elementsEqual(expected.utf8) else {
+            throw WorkspaceError.fileSystem("File changed since it was read; read it again before editing", EBUSY)
+        }
+        return try write(path: path, content: content)
+    }
+
     /// Imports a user-selected UTF-8 file, choosing a fresh name to preserve existing files.
     public func importFile(from source: URL) throws -> String {
         guard source.isFileURL else { throw WorkspaceError.invalidPath(source.absoluteString) }

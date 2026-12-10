@@ -95,6 +95,8 @@ public struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
     public var userAgent: String? = nil
     /// Nil uses streaming for Responses, JSON for the other protocols; older providers decode unchanged.
     public var streamResponses: Bool? = nil
+    public var contextPolicy: ContextPolicy? = nil
+    public var pricing: ModelPricing? = nil
     public var usesStreaming: Bool { (kind == .openAIChat || kind == .openAIResponses) && (streamResponses ?? (kind == .openAIResponses)) }
     public var userAgentPreset: HTTPUserAgentPreset { HTTPUserAgentPreset.matching(userAgent) }
     public var effectiveUserAgent: String { userAgent ?? "DeepSeek-Harness" }
@@ -122,6 +124,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     public var toolCallID: String?
     /// Opaque Responses items, including encrypted reasoning, retained for stateless continuation.
     public var responsesOutput: [JSONValue]? = nil
+    public var attachments: [MessageAttachment]? = nil
     public var createdAt = Date()
     public init(role: MessageRole, content: String, toolCalls: [ToolCall] = [], toolCallID: String? = nil) {
         self.role = role; self.content = content; self.toolCalls = toolCalls; self.toolCallID = toolCallID
@@ -137,6 +140,7 @@ public struct ModelResponse: Sendable {
     public var text: String
     public var toolCalls: [ToolCall]
     public var responsesOutput: [JSONValue]? = nil
+    public var usage: TokenUsage? = nil
     public init(text: String, toolCalls: [ToolCall] = []) { self.text = text; self.toolCalls = toolCalls }
 }
 public enum EventKind: String, Codable, Sendable { case thinking, tool, success, error }
@@ -156,6 +160,19 @@ public struct Conversation: Identifiable, Codable, Hashable, Sendable {
     public var providerID: UUID?
     public var updatedAt = Date()
     public var workspaceID = UUID()
+    public var totalUsage: TokenUsage? = nil
+    public var estimatedCost: Double? = nil
+    public var hasUnpricedUsage: Bool? = nil
+    public var subagentSnapshots: [SubagentCoordinator.Snapshot]? = nil
+    public var archivedSubagentSnapshots: [SubagentCoordinator.Snapshot]? = nil
+    public var contextTokens: Int? = nil
+    public var contextIsEstimate: Bool? = nil
+    /// Full visible messages remain intact; this separate transcript is used after compaction.
+    public var compactedHistory: [ChatMessage]? = nil
+    public var compactedThroughCount: Int? = nil
+    public var compactionCount: Int? = nil
+    public var pinned: Bool? = nil
+    public var modelHistory: [String]? = nil
     public init() {}
 }
 public enum AgentMode: String, Codable, CaseIterable, Identifiable, Sendable {

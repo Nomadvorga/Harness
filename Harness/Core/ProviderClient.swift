@@ -74,11 +74,17 @@ public struct ProviderClient: Sendable {
         guard !provider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ProviderClientError.invalidConfiguration("Choose a model before sending a message.")
         }
+        try validateAttachments(messages)
+        let effort = try openAIReasoningEffort(provider)
         var body: [String: Any] = ["model": provider.model.trimmingCharacters(in: .whitespacesAndNewlines), "stream": provider.usesStreaming]
         switch provider.kind {
         case .openAIChat:
+            if provider.usesStreaming { body["stream_options"] = ["include_usage": true] }
             body["messages"] = try messages.map { message -> [String: Any] in
                 var item: [String: Any] = ["role": message.role.rawValue, "content": message.content]
+                if let attachments = message.attachments, !attachments.isEmpty {
+                    item["content"] = AttachmentContent.chatContent(text: message.content, attachments: attachments)
+                }
                 if message.role == .tool { item["tool_call_id"] = try requiredToolID(message) }
                 if message.role == .assistant, !message.toolCalls.isEmpty {
                     if message.content.isEmpty { item["content"] = NSNull() }
@@ -91,9 +97,7 @@ public struct ProviderClient: Sendable {
             if !tools.isEmpty {
                 body["tools"] = tools.map { ["type": "function", "function": functionDefinition($0)] as [String: Any] }
             }
-            if supportsOpenAIReasoning(provider.model), !provider.reasoningEffort.isEmpty {
-                body["reasoning_effort"] = provider.reasoningEffort
-            }
+            if let effort = effort { body["reasoning_effort"] = effort }
         case .openAIResponses:
             // Keep instructions outside input for gateways backed by the Codex Responses endpoint.
             body["instructions"] = messages.filter { $0.role == .system }.map(\.content).joined(separator: "\n\n")
@@ -108,7 +112,11 @@ public struct ProviderClient: Sendable {
                 } else {
                     if !message.content.isEmpty || message.toolCalls.isEmpty {
                         let type = message.role == .assistant ? "output_text" : "input_text"
-                        input.append(["type": "message", "role": message.role.rawValue, "content": [["type": type, "text": message.content]]])
+                        let content: [[String: Any]]
+                        if let attachments = message.attachments, !attachments.isEmpty {
+                            content = AttachmentContent.responsesContent(text: message.content, attachments: attachments)
+                        } else { content = [["type": type, "text": message.content]] }
+                        input.append(["type": "message", "role": message.role.rawValue, "content": content])
                     }
                     for call in message.toolCalls {
                         input.append(["type": "function_call", "call_id": call.id, "name": call.name, "arguments": call.arguments])
@@ -126,9 +134,7 @@ public struct ProviderClient: Sendable {
                     return definition
                 }
             }
-            if supportsOpenAIReasoning(provider.model), !provider.reasoningEffort.isEmpty {
-                body["reasoning"] = ["effort": provider.reasoningEffort]
-            }
+            if let effort = effort { body["reasoning"] = ["effort": effort] }
         case .anthropic:
             let system = messages.filter { $0.role == .system }.map(\.content).joined(separator: "\n\n")
             if !system.isEmpty { body["system"] = system }
@@ -140,7 +146,9 @@ public struct ProviderClient: Sendable {
                 if message.role == .tool {
                     content.append(["type": "tool_result", "tool_use_id": try requiredToolID(message), "content": message.content])
                 } else {
-                    if !message.content.isEmpty { content.append(["type": "text", "text": message.content]) }
+                    if let attachments = message.attachments, !attachments.isEmpty {
+                        content += try AttachmentContent.anthropicContent(text: message.content, attachments: attachments)
+                    } else if !message.content.isEmpty { content.append(["type": "text", "text": message.content]) }
                     for call in message.toolCalls {
                         content.append(["type": "tool_use", "id": call.id, "name": call.name, "input": try argumentsObject(call.arguments, name: call.name)])
                     }
@@ -162,6 +170,14 @@ public struct ProviderClient: Sendable {
             var names: [String: String] = [:]
             body["messages"] = try messages.map { message -> [String: Any] in
                 var item: [String: Any] = ["role": message.role.rawValue, "content": message.content]
+                if let attachments = message.attachments, !attachments.isEmpty {
+                    let images = AttachmentContent.ollamaImages(attachments: attachments)
+                    if !images.isEmpty { item["images"] = images }
+                    // Reuse the same quoted filename and untrusted-data framing as other protocols.
+                    let textBlocks = AttachmentContent.chatContent(text: message.content, attachments: attachments)
+                        .compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
+                    item["content"] = textBlocks.joined(separator: "\n\n")
+                }
                 if message.role == .tool {
                     let id = try requiredToolID(message)
                     if let name = names[id] { item["tool_name"] = name }
@@ -192,6 +208,11 @@ public struct ProviderClient: Sendable {
                   let message = first["message"] as? [String: Any] else {
                 throw ProviderClientError.invalidResponse("The chat response is missing its assistant message.")
             }
+            // Compatible gateways may omit the reason. When present it must confirm a complete turn.
+            if let reason = first["finish_reason"] as? String,
+               !["stop", "tool_calls", "function_call"].contains(reason) {
+                throw ProviderClientError.invalidResponse("The chat response did not complete: \(reason). No partial tools were executed.")
+            }
             if let content = message["content"] as? String { text.append(content) }
             if let blocks = message["content"] as? [[String: Any]] {
                 text += blocks.compactMap { $0["text"] as? String }
@@ -220,6 +241,16 @@ public struct ProviderClient: Sendable {
                 }
             }
         case .anthropic:
+            if let reason = root["stop_reason"] as? String {
+                // Refusal is an explicit failure, so it cannot become a compaction summary
+                // or execute tool blocks accompanying a refused/incomplete response.
+                if reason == "refusal" {
+                    throw ProviderClientError.invalidResponse("The Messages request was refused by the provider.")
+                }
+                guard ["end_turn", "stop_sequence", "tool_use"].contains(reason) else {
+                    throw ProviderClientError.invalidResponse("The Messages response did not complete: \(reason). No partial tools were executed.")
+                }
+            }
             guard let content = root["content"] as? [[String: Any]] else {
                 throw ProviderClientError.invalidResponse("The Messages response is missing its content array.")
             }
@@ -241,6 +272,7 @@ public struct ProviderClient: Sendable {
             throw ProviderClientError.invalidResponse("The provider returned neither text nor tool calls.")
         }
         var result = ModelResponse(text: combined, toolCalls: calls)
+        result.usage = TokenUsage.decode(root, kind: kind)
         if kind == .openAIResponses, let output = root["output"] as? [[String: Any]] {
             result.responsesOutput = try JSONDecoder().decode([JSONValue].self, from: JSONSerialization.data(withJSONObject: output))
         }
@@ -277,7 +309,11 @@ public struct ProviderClient: Sendable {
         var refusal = ""
         var calls: [Int: [String: Any]] = [:]
         var finished = false
+        var usageFields: [String: Any] = [:]
         for frame in frames {
+            if let fields = frame["usage"] as? [String: Any] {
+                usageFields = mergingUsage(usageFields, fields)
+            }
             if let error = errorMessage(frame) { throw ProviderClientError.invalidResponse(error) }
             guard let choices = frame["choices"] as? [[String: Any]],
                   let choice = choices.first(where: { ($0["index"] as? Int ?? 0) == 0 }) else { continue }
@@ -311,7 +347,9 @@ public struct ProviderClient: Sendable {
             throw ProviderClientError.invalidResponse("The chat stream ended before its completion marker. No partial tools were executed.")
         }
         let message: [String: Any] = ["content": text.isEmpty ? refusal : text, "tool_calls": calls.keys.sorted().compactMap { calls[$0] }]
-        return try decodeResponse(JSONSerialization.data(withJSONObject: ["choices": [["message": message]]]), kind: kind)
+        var result = try decodeResponse(JSONSerialization.data(withJSONObject: ["choices": [["message": message]]]), kind: kind)
+        result.usage = TokenUsage.decode(["usage": usageFields], kind: kind)
+        return result
     }
 
     private func serverEvents(_ source: String) throws -> [[String: Any]] {
@@ -392,9 +430,47 @@ public struct ProviderClient: Sendable {
         return id
     }
 
-    private func supportsOpenAIReasoning(_ model: String) -> Bool {
-        let name = model.lowercased().split(separator: "/").last.map(String.init) ?? model.lowercased()
-        return name.hasPrefix("o1") || name.hasPrefix("o3") || name.hasPrefix("o4") || name.hasPrefix("gpt-5") || name.hasPrefix("gpt-6")
+    private func validateAttachments(_ messages: [ChatMessage]) throws {
+        for message in messages {
+            let attachments = message.attachments ?? []
+            guard attachments.count <= MessageAttachment.maximumCount else { throw AttachmentError.tooManyAttachments }
+            guard attachments.isEmpty || message.role == .user else {
+                throw ProviderClientError.invalidConfiguration("Attachments are supported on user messages only.")
+            }
+        }
+    }
+
+    /// Usage chunks report cumulative counters, not increments. Preserve omitted fields without
+    /// adding counts or erasing earlier cache/reasoning details when the final chunk is sparse.
+    private func mergingUsage(_ previous: [String: Any], _ next: [String: Any]) -> [String: Any] {
+        var result = previous
+        for (key, value) in next {
+            if value is NSNull { continue }
+            if let nested = value as? [String: Any] {
+                result[key] = mergingUsage(previous[key] as? [String: Any] ?? [:], nested)
+            } else { result[key] = value }
+        }
+        return result
+    }
+
+    private func openAIReasoningEffort(_ provider: ProviderConfig) throws -> String? {
+        guard provider.kind == .openAIChat || provider.kind == .openAIResponses else { return nil }
+        let model = provider.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let name = model.split(separator: "/").last.map(String.init) ?? model
+        func family(_ prefix: String) -> Bool { name == prefix || name.hasPrefix(prefix + "-") || name.hasPrefix(prefix + ".") }
+        // Preview/mini o1 endpoints and chat-latest variants do not accept configurable effort.
+        guard name != "o1-preview", !name.hasPrefix("o1-preview-"),
+              name != "o1-mini", !name.hasPrefix("o1-mini-"), !name.contains("chat-latest"),
+              family("o1") || family("o3") || family("o4") || family("gpt-5") || family("gpt-6") else { return nil }
+        let effort = provider.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !effort.isEmpty else { return nil }
+        let allowed: Set<String> = family("o1") || family("o3") || family("o4")
+            ? ["low", "medium", "high"] : ["none", "minimal", "low", "medium", "high", "xhigh"]
+        guard allowed.contains(effort) else {
+            throw ProviderClientError.invalidConfiguration("Reasoning effort '\(effort)' is not supported for \(provider.model). Choose \(allowed.sorted().joined(separator: ", ")), or leave it empty for the provider default.")
+        }
+        // GPT gateway aliases vary by release; the server validates the selected level for its model.
+        return effort
     }
 
     private func endpoint(provider: ProviderConfig, listingModels: Bool) throws -> URL {
