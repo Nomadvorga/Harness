@@ -15,18 +15,23 @@ final class SubagentCoordinatorTests: XCTestCase {
     ) throws -> (SubagentCoordinator, ChildFixture, WorkspaceService) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("subagent-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let workspace = try WorkspaceService(root: root)
         let host = "child-\(UUID().uuidString.lowercased()).invalid"
         let fixture = ChildFixture(holding: holding, toolLoop: toolLoop, attemptWrite: attemptWrite, requestedTool: requestedTool)
         ChildFixtures.shared.install(fixture, host: host)
-        addTeardownBlock { ChildFixtures.shared.remove(host: host) }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ChildFixtureProtocol.self]
         let client = ProviderClient(session: URLSession(configuration: configuration))
         let provider = ProviderConfig(name: "Child fixture", kind: .openAIChat, baseURL: "https://\(host)/v1", model: "fixture", requiresAPIKey: false)
         let coordinator = SubagentCoordinator(provider: provider, apiKey: "", workspace: workspace, client: client, maximumConcurrent: maximumConcurrent, maximumRuns: maximumRuns, onEvent: onEvent, onUsage: onUsage, onSnapshot: onSnapshot)
-        addTeardownBlock { await coordinator.cancelAll(); await coordinator.finishAll() }
+        addTeardownBlock {
+            // Keep the URLProtocol fixture alive until every launched request has unwound.
+            // Separate sync/async teardown blocks can otherwise remove it first.
+            await coordinator.cancelAll()
+            await coordinator.finishAll()
+            ChildFixtures.shared.remove(host: host)
+            try? FileManager.default.removeItem(at: root)
+        }
         return (coordinator, fixture, workspace)
     }
 
@@ -437,7 +442,12 @@ private final class ChildFixtureProtocol: URLProtocol {
     override func startLoading() {
         do {
             let url = try XCTUnwrap(request.url)
-            let fixture = try XCTUnwrap(ChildFixtures.shared.fixture(host: url.host ?? ""))
+            guard let fixture = ChildFixtures.shared.fixture(host: url.host ?? "") else {
+                // URLSession may deliver a queued protocol callback after cancellation
+                // and teardown have retired this fixture. It is a cancelled request.
+                client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                return
+            }
             var data = request.httpBody ?? Data()
             if data.isEmpty, let stream = request.httpBodyStream {
                 stream.open(); defer { stream.close() }
