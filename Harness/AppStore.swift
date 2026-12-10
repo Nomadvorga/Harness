@@ -9,7 +9,9 @@ final class AppStore {
     var conversations: [Conversation] = []
     var selectedConversationID: UUID?
     var selectedProviderID: UUID?
-    var mode: AgentMode = .ask
+    var mode: AgentMode = .agent {
+        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "harness.agentMode") }
+    }
     var isRunning = false
     var status = "Ready"
     var errorMessage: String?
@@ -21,6 +23,44 @@ final class AppStore {
     var githubConnected = false
     var githubLogin = ""
     var githubRepositories: [GitHubRepository] = []
+    var draftAttachments: [MessageAttachment] = []
+    var commandOutput: String?
+    var requestModelPicker = false
+    var isCompacting = false
+    var requestedPanel: ChatPanel?
+    var exportedConversationURL: URL?
+    var childAgents: [SubagentCoordinator.Snapshot] { (conversation?.archivedSubagentSnapshots ?? []) + (conversation?.subagentSnapshots ?? []) }
+    var workspaceSkills: [WorkspaceSkill] = []
+    var workspaceCommands: [WorkspaceCommand] = []
+    private var deliveredChildGenerations: [String: Int] = [:]
+    private var activeRunID: UUID?
+    private var activeConversationID: UUID?
+    private var subagents: SubagentCoordinator?
+    private var toolExecutor: ExtendedToolExecutor?
+    private var lastAutoCompactionTokenCount: Int?
+
+    var modelHistory: [ChatMessage] { history(for: conversation) }
+    private func history(for item: Conversation?) -> [ChatMessage] {
+        guard let item else { return [] }
+        if let compacted = item.compactedHistory {
+            return compacted + item.messages.dropFirst(max(0, min(item.compactedThroughCount ?? 0, item.messages.count)))
+        }
+        return item.messages
+    }
+    var contextPolicy: ContextPolicy { selectedProvider?.contextPolicy ?? ContextPolicy() }
+    var contextTokenCount: Int { conversation?.contextTokens ?? ContextManager.estimateTokens(messages: [AgentRunner.systemMessage] + modelHistory, tools: availableTools) }
+    var contextPercent: Int { min(999, Int(Double(contextTokenCount) / Double(contextPolicy.effectiveContextWindow) * 100)) }
+    var tokenSummary: String { UsageFormatting.tokens(conversation?.totalUsage?.totalTokens ?? 0) }
+    var costSummary: String {
+        guard let cost = conversation?.estimatedCost else { return "Cost —" }
+        return UsageFormatting.currency(cost) + (conversation?.hasUnpricedUsage == true ? "+" : "")
+    }
+    var stepLimit: Int { min(64, max(1, UserDefaults.standard.object(forKey: "harness.maxSteps") as? Int ?? 32)) }
+    var allowsSubagents: Bool { UserDefaults.standard.object(forKey: "harness.subagents") as? Bool ?? true }
+    var allowsWeb: Bool { UserDefaults.standard.object(forKey: "harness.web") as? Bool ?? true }
+    var availableTools: [ToolDefinition] {
+        AgentRunner.tools + ExtendedToolExecutor.definitions.filter { allowsWeb || $0.name != "web_fetch" } + (allowsSubagents ? SubagentCoordinator.definitions : [])
+    }
 
     private let secretStore = SecretStore()
     private let persistenceURL: URL
@@ -58,6 +98,7 @@ final class AppStore {
         do { try fm.createDirectory(at: root, withIntermediateDirectories: true) }
         catch { errorMessage = "Could not create workspace: \(error.localizedDescription)" }
         workspace = (try? WorkspaceService(root: root)) ?? (try! WorkspaceService(root: fm.temporaryDirectory.appendingPathComponent("HarnessWorkspace", isDirectory: true)))
+        mode = AgentMode(rawValue: UserDefaults.standard.string(forKey: "harness.agentMode") ?? "") ?? .agent
         load()
         if providers.isEmpty {
             let starter = ProviderConfig(name: "OpenAI", kind: .openAIResponses, baseURL: "https://api.openai.com/v1", model: "gpt-4.1")
@@ -88,28 +129,53 @@ final class AppStore {
         persist()
     }
     func deleteConversation(_ id: UUID) {
+        guard id != activeConversationID else { errorMessage = "Stop the active run before deleting its thread."; return }
         conversations.removeAll { $0.id == id }
         if selectedConversationID == id { selectedConversationID = conversations.first?.id }
         persist()
     }
-    func send(_ text: String) {
+    @discardableResult
+    func send(_ text: String, interpretCommands: Bool = true) -> Bool {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, !isRunning else { return }
+        if interpretCommands {
+            if let error = ChatCommandCatalog.validationError(for: prompt) { errorMessage = error; return false }
+            if let command = ChatCommand.parse(prompt) {
+                if case .unknown(let name) = command {
+                    guard !isRunning else { return false }
+                    guard let custom = workspaceCommands.first(where: { $0.name.lowercased() == name }) else {
+                        errorMessage = "Unknown command /\(name). Use /help for available commands."
+                        Task { await refreshCatalogs() }
+                        return false
+                    }
+                    let arguments = prompt.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).dropFirst().first.map(String.init) ?? ""
+                    return send(custom.expand(arguments: arguments), interpretCommands: false)
+                }
+                return handleCommand(command)
+            }
+        }
+        guard (!prompt.isEmpty || !draftAttachments.isEmpty), !isRunning else { return false }
         if conversation == nil { newConversation() }
         guard let provider = selectedProvider, let id = selectedConversationID else {
-            errorMessage = "Add an AI provider in Settings first."; return
+            errorMessage = "Add an AI provider in Settings first."; return false
         }
         let key = providerAPIKey(provider.id)
-        if provider.requiresAPIKey && key.isEmpty { errorMessage = "Add an API key for \(provider.name) in Settings."; return }
+        if provider.requiresAPIKey && key.isEmpty { errorMessage = "Add an API key for \(provider.name) in Settings."; return false }
+        adoptProvider(provider, conversationID: id)
+        var message = ChatMessage(role: .user, content: prompt.isEmpty ? "Please inspect the attached files." : prompt)
+        message.attachments = draftAttachments.isEmpty ? nil : draftAttachments
         updateConversation(id) { item in
             item.providerID = provider.id
-            if item.messages.isEmpty { item.title = String(prompt.prefix(48)) }
-            item.messages.append(ChatMessage(role: .user, content: prompt))
+            if item.messages.isEmpty { item.title = String((prompt.isEmpty ? draftAttachments.first?.name ?? "Attachments" : prompt).prefix(48)) }
+            item.messages.append(message)
+            item.contextTokens = nil
+            item.contextIsEstimate = true
         }
+        draftAttachments = []
         startRun(provider: provider, key: key, conversationID: id)
+        return true
     }
     var canRetryMessage: Bool {
-        !isRunning && conversation?.messages.last?.role == .user && conversation?.events.last?.kind == .error
+        !isRunning && conversation?.messages.contains(where: { $0.role == .user }) == true && conversation?.events.last?.kind == .error
     }
     func retryLastMessage() {
         guard canRetryMessage, let id = selectedConversationID, let provider = selectedProvider else { return }
@@ -117,38 +183,80 @@ final class AppStore {
         guard !provider.requiresAPIKey || !key.isEmpty else {
             errorMessage = "Add an API key for \(provider.name) in Settings."; return
         }
-        updateConversation(id) { $0.providerID = provider.id }
+        adoptProvider(provider, conversationID: id)
         startRun(provider: provider, key: key, conversationID: id)
     }
     private func startRun(provider: ProviderConfig, key: String, conversationID id: UUID) {
+        let runID = UUID()
+        activeRunID = runID
+        activeConversationID = id
         isRunning = true
         errorMessage = nil
         status = "Working…"
-        let history = conversation?.messages ?? []
+        updateConversation(id) { item in
+            let archiveID = String(runID.uuidString.prefix(8)).lowercased()
+            let previous = (item.subagentSnapshots ?? []).map { snapshot in
+                var archived = snapshot
+                archived.id = "previous-\(archiveID)-\(snapshot.id)"
+                return archived
+            }
+            item.archivedSubagentSnapshots = (item.archivedSubagentSnapshots ?? []) + previous
+            item.subagentSnapshots = []
+        }
+        deliveredChildGenerations = [:]
+        lastAutoCompactionTokenCount = nil
+        let history = history(for: conversations.first { $0.id == id })
+        let mode = self.mode
+        let maxSteps = stepLimit
+        let executor = ExtendedToolExecutor(workspace: workspace, onChange: { change in
+            await self.appendChange(change)
+        })
+        let coordinator = SubagentCoordinator(provider: provider, apiKey: key, workspace: workspace,
+            onEvent: { event in await self.receiveEvent(event, conversationID: id, runID: runID) },
+            onUsage: { usage in await self.receiveUsage(usage, provider: provider, conversationID: id, runID: runID) },
+            onSnapshot: { snapshot in await self.receiveChild(snapshot, conversationID: id, runID: runID) })
+        toolExecutor = executor
+        subagents = coordinator
+        let extraTools = availableTools.filter { definition in !AgentRunner.tools.contains { $0.name == definition.name } }
         runTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let runner = AgentRunner()
-                try await runner.run(provider: provider, apiKey: key, messages: history, workspace: self.workspace, mode: self.mode, maxSteps: 16,
-                    approve: { call in await self.requestApproval(call) },
-                    onEvent: { event in await self.appendEvent(event, to: id) },
-                    onMessage: { message in await self.appendMessage(message, to: id) },
-                    onChange: { change in await self.appendChange(change) })
-                await self.finishRun(message: "Done")
-            } catch is CancellationError {
-                await self.finishRun(message: "Stopped")
+                try await AgentRunner().run(provider: provider, apiKey: key, messages: history, workspace: self.workspace,
+                    mode: mode, maxSteps: maxSteps, extraTools: extraTools,
+                    executeExtra: { name, arguments in
+                        if SubagentCoordinator.definitions.contains(where: { $0.name == name }) {
+                            return try await coordinator.execute(name: name, arguments: arguments)
+                        }
+                        return try await executor.execute(name: name, arguments: arguments)
+                    },
+                    prepareHistory: { messages in
+                        try await self.prepareRunHistory(messages, provider: provider, key: key, conversationID: id, runID: runID, tools: AgentRunner.tools + extraTools)
+                    },
+                    beforeFinish: { try await self.collectChildren(coordinator, runID: runID) },
+                    approve: { call in await self.requestApproval(call, runID: runID) },
+                    onEvent: { event in await self.receiveEvent(event, conversationID: id, runID: runID) },
+                    onMessage: { message in await self.receiveMessage(message, conversationID: id, runID: runID) },
+                    onChange: { change in await self.appendChange(change) },
+                    onUsage: { usage in await self.receiveUsage(usage, provider: provider, conversationID: id, runID: runID) })
+                await coordinator.finishAll()
+                self.finishRun(message: "Done", runID: runID)
             } catch {
-                await self.finishRun(message: error.localizedDescription, isError: true)
+                await coordinator.cancelAll()
+                await coordinator.finishAll()
+                let cancelled = error is CancellationError || Task.isCancelled
+                self.finishRun(message: cancelled ? "Stopped" : error.localizedDescription, isError: !cancelled, runID: runID)
             }
+            await self.refreshFiles()
         }
     }
     func stop() {
+        guard isRunning else { return }
+        status = "Stopping…"
         runTask?.cancel()
         approvalContinuation?.resume(returning: false)
         approvalContinuation = nil
         pendingApproval = nil
-        isRunning = false
-        status = "Stopped"
+        if let subagents { Task { await subagents.cancelAll() } }
     }
     func approveTool(_ allow: Bool) {
         pendingApproval = nil
@@ -156,6 +264,13 @@ final class AppStore {
         approvalContinuation = nil
     }
     func saveProvider(_ provider: ProviderConfig, apiKey: String) {
+        guard !isRunning else { return }
+        if let previous = providers.first(where: { $0.id == provider.id }),
+           previous.model != provider.model || previous.kind != provider.kind || previous.baseURL != provider.baseURL || providerAPIKey(provider.id) != apiKey {
+            for index in conversations.indices where conversations[index].providerID == provider.id {
+                clearOpaqueResponses(in: &conversations[index])
+            }
+        }
         if let index = providers.firstIndex(where: { $0.id == provider.id }) { providers[index] = provider }
         else { providers.append(provider) }
         selectedProviderID = provider.id
@@ -167,6 +282,7 @@ final class AppStore {
         } catch { errorMessage = "Could not save key: \(error.localizedDescription)" }
     }
     func deleteProvider(_ id: UUID) {
+        guard !isRunning else { return }
         providers.removeAll { $0.id == id }
         try? secretStore.remove(id.uuidString)
         if selectedProviderID == id { selectedProviderID = providers.first?.id }
@@ -176,6 +292,178 @@ final class AppStore {
         try await ProviderClient().models(provider: provider, apiKey: apiKey)
     }
     func providerAPIKey(_ id: UUID) -> String { (try? secretStore.get(id.uuidString)) ?? "" }
+
+    private func clearOpaqueResponses(in item: inout Conversation) {
+        for index in item.messages.indices { item.messages[index].responsesOutput = nil }
+        if var compacted = item.compactedHistory {
+            for index in compacted.indices { compacted[index].responsesOutput = nil }
+            item.compactedHistory = compacted
+        }
+        item.contextTokens = nil
+    }
+    private func adoptProvider(_ provider: ProviderConfig, conversationID id: UUID) {
+        updateConversation(id) { item in
+            if item.providerID != provider.id { clearOpaqueResponses(in: &item) }
+            item.providerID = provider.id
+        }
+    }
+    func setModel(_ model: String) {
+        guard !isRunning, var provider = selectedProvider else { return }
+        let value = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.count <= 256, value.rangeOfCharacter(from: .controlCharacters) == nil else { return }
+        if provider.model != value { provider.pricing = nil }
+        provider.model = value
+        saveProvider(provider, apiKey: providerAPIKey(provider.id))
+    }
+    func updateContextPolicy(_ policy: ContextPolicy) {
+        guard !isRunning, var provider = selectedProvider else { return }
+        provider.contextPolicy = policy
+        saveProvider(provider, apiKey: providerAPIKey(provider.id))
+    }
+    func addAttachment(_ attachment: MessageAttachment) {
+        guard !isRunning else { return }
+        guard draftAttachments.count < MessageAttachment.maximumCount else { errorMessage = AttachmentError.tooManyAttachments.localizedDescription; return }
+        draftAttachments.append(attachment)
+    }
+    func removeAttachment(_ id: UUID) { draftAttachments.removeAll { $0.id == id } }
+    func refreshCatalogs() async {
+        do {
+            workspaceSkills = try await ExtendedToolExecutor(workspace: workspace).listSkills()
+            workspaceCommands = try await WorkspaceCommand.loadAll(workspace: workspace)
+        } catch { errorMessage = error.localizedDescription }
+    }
+    func loadSkill(_ name: String) async -> String? {
+        do {
+            return try await ExtendedToolExecutor(workspace: workspace).execute(name: "skill", arguments: ["name": .string(name)])
+        } catch { errorMessage = error.localizedDescription; return nil }
+    }
+    func cancelChild(_ id: String) async {
+        guard selectedConversationID == activeConversationID, let subagents else { return }
+        do { _ = try await subagents.cancel(id: id) }
+        catch { errorMessage = error.localizedDescription }
+    }
+    func compactNow() {
+        guard !isRunning, let id = selectedConversationID, let provider = selectedProvider else { return }
+        let key = providerAPIKey(provider.id)
+        guard !provider.requiresAPIKey || !key.isEmpty else { errorMessage = "Add the provider API key in Settings first."; return }
+        adoptProvider(provider, conversationID: id)
+        let messages = modelHistory
+        let policy = contextPolicy
+        let tools = availableTools
+        let runID = UUID()
+        activeRunID = runID
+        activeConversationID = id
+        isRunning = true; isCompacting = true; status = "Compacting context…"
+        runTask = Task {
+            do {
+                let result = try await ContextManager.compact(messages: messages, provider: provider, apiKey: key, client: ProviderClient(), keepRecent: policy.effectiveKeepRecentMessages, onUsage: { usage in
+                    await self.receiveUsage(usage, provider: provider, conversationID: id, runID: runID)
+                })
+                try Task.checkCancellation()
+                guard activeRunID == runID else { return }
+                if !result.summary.isEmpty { saveCompaction(result, conversationID: id, tools: tools) }
+                finishRun(message: result.summary.isEmpty ? "No older complete turns to compact" : "Context compacted", runID: runID)
+            } catch {
+                let cancelled = error is CancellationError || Task.isCancelled
+                finishRun(message: cancelled ? "Stopped" : error.localizedDescription, isError: !cancelled, runID: runID)
+            }
+        }
+    }
+    private func showOutput(_ text: String) {
+        exportedConversationURL = nil
+        commandOutput = text
+        requestedPanel = .output
+    }
+    @discardableResult
+    private func handleCommand(_ command: ChatCommand) -> Bool {
+        if command == .stop { stop(); return true }
+        if case .unknown(let name) = command {
+            guard !isRunning else { return false }
+            // Resolve custom Markdown templates after refreshing the sandboxed catalog.
+            Task {
+                await refreshCatalogs()
+                if let custom = workspaceCommands.first(where: { $0.name.lowercased() == name }) {
+                    showOutput("Use /\(custom.name) followed by its arguments.\n\n\(custom.description)")
+                } else { showOutput("Unknown command /\(name). Use /help for available commands.") }
+            }
+            return true
+        }
+        switch command {
+        case .help: requestedPanel = .commands
+        case .status, .context: requestedPanel = .context
+        case .cost: requestedPanel = .usage
+        case .tools: requestedPanel = .tools
+        case .skills: requestedPanel = .skills; Task { await refreshCatalogs() }
+        case .agents: requestedPanel = .agents
+        case .models(let model):
+            guard !isRunning else { return false }
+            if model.isEmpty { requestModelPicker = true } else { setModel(model) }
+        case .effort(let value):
+            guard !isRunning, var provider = selectedProvider else { return false }
+            if value.isEmpty { showOutput("Reasoning effort: \(provider.reasoningEffort.isEmpty ? "server default" : provider.reasoningEffort)\nUse /effort default|none|minimal|low|medium|high|xhigh. Availability depends on the configured model.") }
+            else {
+                provider.reasoningEffort = value == "default" ? "" : value.lowercased()
+                saveProvider(provider, apiKey: providerAPIKey(provider.id))
+            }
+        case .compact: compactNow()
+        case .autoCompact(let value):
+            guard !isRunning else { return false }
+            var policy = contextPolicy
+            if value.isEmpty { requestedPanel = .context }
+            else {
+                switch value.lowercased() {
+                case "on": policy.autoCompact = true
+                case "off": policy.autoCompact = false
+                default:
+                    if let threshold = ChatCommandCatalog.autoCompactThreshold(for: value) {
+                        policy.thresholdPercent = Int((threshold * 100).rounded()); policy.autoCompact = true
+                    }
+                }
+                updateContextPolicy(policy)
+            }
+        case .newThread:
+            guard !isRunning else { return false }; newConversation()
+        case .clear:
+            guard !isRunning, let id = selectedConversationID else { return false }
+            updateConversation(id) { item in
+                item.messages = []; item.events = []; item.compactedHistory = nil; item.compactedThroughCount = nil
+                item.contextTokens = nil; item.subagentSnapshots = []; item.archivedSubagentSnapshots = []
+            }
+            status = "Context cleared; usage totals retained"
+        case .retry: retryLastMessage()
+        case .rename(let title):
+            guard let id = selectedConversationID else { return false }
+            updateConversation(id) { $0.title = String(title.prefix(120)) }
+        case .export(let format): exportConversation(format: format)
+        case .theme(let value):
+            if value.isEmpty { showOutput("Theme: \(UserDefaults.standard.string(forKey: WorkspaceAppearance.themeKey) ?? "system")\nUse /theme system|light|dark. Backgrounds and accent colors are in Settings → Appearance.") }
+            else { UserDefaults.standard.set(value.lowercased(), forKey: WorkspaceAppearance.themeKey) }
+        case .stop, .unknown: break
+        }
+        return true
+    }
+    private func exportConversation(format: String) {
+        guard let item = conversation else { showOutput("Start a thread before exporting."); return }
+        do {
+            let isJSON = format.lowercased() == "json"
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Harness-\(item.id.uuidString).\(isJSON ? "json" : "md")")
+            let data: Data
+            if isJSON {
+                let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
+                data = try encoder.encode(item)
+            } else {
+                let transcript = item.messages.map { message in
+                    let files = (message.attachments ?? []).map { "Attachment: \($0.name) (\($0.mediaType))" }.joined(separator: "\n")
+                    let calls = message.toolCalls.map { "Tool: \($0.name)\n\($0.arguments)" }.joined(separator: "\n\n")
+                    return "## \(message.role.rawValue.capitalized)\n\n\(message.content)\n\n\(files)\n\n\(calls)"
+                }.joined(separator: "\n\n---\n\n")
+                data = Data(("# \(item.title)\n\n" + transcript).utf8)
+            }
+            try data.write(to: url, options: .atomic)
+            showOutput("Thread export is ready to share. JSON includes original attachments and child histories. Markdown includes message text and attachment references.")
+            exportedConversationURL = url
+        } catch { errorMessage = "Could not export thread: \(error.localizedDescription)" }
+    }
 
     func refreshFiles() async {
         do {
@@ -259,15 +547,22 @@ final class AppStore {
     func publishGitHub(repo: GitHubRepository, base: String, branch: String, title: String) async -> URL? {
         guard !changes.isEmpty else { errorMessage = "There are no pending file changes."; return nil }
         do {
-            let url = try await githubClient().publishChanges(owner: repo.ownerLogin, repo: repo.name, base: base, branch: branch, changes: changes, title: title, body: "Created with Harness on iOS.")
-            changes.removeAll()
+            let publishingChanges = changes
+            let url = try await githubClient().publishChanges(owner: repo.ownerLogin, repo: repo.name, base: base, branch: branch, changes: publishingChanges, title: title, body: "Created with Harness on iOS.")
+            changes = changes.compactMap { current in
+                guard let published = publishingChanges.first(where: { $0.path == current.path }) else { return current }
+                guard current.after != published.after else { return nil }
+                return FileChange(path: current.path, before: published.after, after: current.after)
+            }
+            persist()
             status = "Pull request created"
             return url
         } catch { errorMessage = "Could not publish changes: \(error.localizedDescription)"; return nil }
     }
 
-    private func requestApproval(_ call: ToolCall) async -> Bool {
-        await withCheckedContinuation { continuation in
+    private func requestApproval(_ call: ToolCall, runID: UUID) async -> Bool {
+        guard !Task.isCancelled, isRunning, activeRunID == runID, approvalContinuation == nil else { return false }
+        return await withCheckedContinuation { continuation in
             self.pendingApproval = call
             self.approvalContinuation = continuation
         }
@@ -282,9 +577,84 @@ final class AppStore {
         if let index = changes.firstIndex(where: { $0.path == change.path }) {
             changes[index] = FileChange(path: change.path, before: changes[index].before, after: change.after)
         } else { changes.append(change) }
+        persist()
     }
-    private func finishRun(message: String, isError: Bool = false) {
-        isRunning = false; runTask = nil; pendingApproval = nil; status = message
+    private func receiveEvent(_ event: AgentEvent, conversationID id: UUID, runID: UUID) {
+        guard activeRunID == runID else { return }
+        if event.kind == .thinking || event.kind == .tool { status = event.title }
+        appendEvent(event, to: id)
+    }
+    private func receiveMessage(_ message: ChatMessage, conversationID id: UUID, runID: UUID) {
+        guard activeRunID == runID else { return }
+        updateConversation(id) { item in
+            item.messages.append(message)
+            item.contextTokens = nil
+            item.contextIsEstimate = true
+        }
+    }
+    private func receiveUsage(_ usage: TokenUsage, provider: ProviderConfig, conversationID id: UUID, runID: UUID? = nil) {
+        if let runID, activeRunID != runID { return }
+        updateConversation(id) { item in
+            item.totalUsage = (item.totalUsage ?? TokenUsage()).adding(usage)
+            if let pricing = provider.pricing {
+                let total = (item.estimatedCost ?? 0) + pricing.cost(for: usage)
+                item.estimatedCost = total.isFinite ? total : Double.greatestFiniteMagnitude
+            } else { item.hasUnpricedUsage = true }
+        }
+    }
+    private func receiveChild(_ snapshot: SubagentCoordinator.Snapshot, conversationID id: UUID, runID: UUID) {
+        guard activeRunID == runID else { return }
+        updateConversation(id) { item in
+            if let index = item.subagentSnapshots?.firstIndex(where: { $0.id == snapshot.id }) { item.subagentSnapshots?[index] = snapshot }
+            else { item.subagentSnapshots = (item.subagentSnapshots ?? []) + [snapshot] }
+        }
+    }
+    private func collectChildren(_ coordinator: SubagentCoordinator, runID: UUID) async throws -> String? {
+        await coordinator.finishAll()
+        try Task.checkCancellation()
+        guard activeRunID == runID else { throw CancellationError() }
+        let snapshots = await coordinator.snapshots()
+        let pending = snapshots.filter { deliveredChildGenerations[$0.id] != $0.generation }
+        guard !pending.isEmpty else { return nil }
+        for child in pending { deliveredChildGenerations[child.id] = child.generation }
+        return pending.map { "\($0.id) [\($0.status.rawValue)]:\n\($0.result ?? $0.error ?? "No text result.")" }.joined(separator: "\n\n")
+    }
+    private func prepareRunHistory(_ messages: [ChatMessage], provider: ProviderConfig, key: String, conversationID id: UUID, runID: UUID, tools: [ToolDefinition]) async throws -> [ChatMessage] {
+        try Task.checkCancellation()
+        guard activeRunID == runID else { throw CancellationError() }
+        let tokens = ContextManager.estimateTokens(messages: [AgentRunner.systemMessage] + messages, tools: tools)
+        updateConversation(id) { $0.contextTokens = tokens; $0.contextIsEstimate = true }
+        let policy = provider.contextPolicy ?? ContextPolicy()
+        guard ContextManager.shouldCompact(estimatedTokens: tokens, policy: policy) else { return messages }
+        if let previous = lastAutoCompactionTokenCount, tokens <= min(Int.max - max(1_024, previous / 10), previous) + max(1_024, previous / 10) { return messages }
+        lastAutoCompactionTokenCount = tokens
+        isCompacting = true
+        status = "Compacting context…"
+        defer { isCompacting = false }
+        let result = try await ContextManager.compact(messages: messages, provider: provider, apiKey: key, client: ProviderClient(), keepRecent: policy.effectiveKeepRecentMessages, onUsage: { usage in
+                    await self.receiveUsage(usage, provider: provider, conversationID: id, runID: runID)
+                })
+        try Task.checkCancellation()
+        guard activeRunID == runID else { throw CancellationError() }
+        if !result.summary.isEmpty { saveCompaction(result, conversationID: id, tools: tools) }
+        return result.messages
+    }
+    private func saveCompaction(_ result: CompactionResult, conversationID id: UUID, tools: [ToolDefinition]) {
+        updateConversation(id) { item in
+            item.compactedHistory = result.messages
+            item.compactedThroughCount = item.messages.count
+            item.compactionCount = (item.compactionCount ?? 0) + 1
+            item.contextTokens = ContextManager.estimateTokens(messages: [AgentRunner.systemMessage] + result.messages, tools: tools)
+            item.contextIsEstimate = true
+            item.events.append(AgentEvent(title: "Context compacted", detail: "Original messages remain in the transcript.", kind: .success))
+        }
+    }
+    private func finishRun(message: String, isError: Bool = false, runID: UUID) {
+        guard activeRunID == runID else { return }
+        isRunning = false; isCompacting = false; runTask = nil; pendingApproval = nil; status = message
+        activeRunID = nil
+        activeConversationID = nil
+        subagents = nil
         if isError { errorMessage = message }
         persist()
     }

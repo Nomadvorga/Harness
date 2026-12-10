@@ -107,6 +107,55 @@ final class ProviderStreamingTests: XCTestCase {
         XCTAssertEqual(response.toolCalls, [ToolCall(id: "a", name: "read_file", arguments: #"{"path":"a.txt"}"#), ToolCall(id: "b", name: "list_files", arguments: "{}")])
     }
 
+    func testChatStreamingRequestsUsageAndJSONRequestsDoNot() throws {
+        var config = provider(.openAIChat)
+        config.streamResponses = true
+        let streaming = try payload(ProviderClient().completionRequest(provider: config, apiKey: "test", messages: [], tools: []))
+        XCTAssertEqual((streaming["stream_options"] as? [String: Any])?["include_usage"] as? Bool, true)
+        config.streamResponses = false
+        let json = try payload(ProviderClient().completionRequest(provider: config, apiKey: "test", messages: [], tools: []))
+        XCTAssertNil(json["stream_options"])
+    }
+
+    func testChatStreamPreservesCumulativeUsageAndSparseDetails() throws {
+        let stream = #"""
+        data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":70},"completion_tokens_details":{"reasoning_tokens":3}}}
+
+        data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":15}}}
+
+        data: {"choices":[],"usage":{"total_tokens":120,"prompt_tokens_details":null}}
+
+        data: [DONE]
+
+        """#
+        let response = try ProviderClient().decodeCompletion(Data(stream.utf8), kind: .openAIChat)
+        XCTAssertEqual(response.text, "Hi")
+        XCTAssertEqual(response.usage, TokenUsage(inputTokens: 100, outputTokens: 20, cachedInputTokens: 70, reasoningTokens: 15))
+        XCTAssertEqual(response.usage?.totalTokens, 120, "Usage frames are cumulative snapshots, never increments")
+    }
+
+    func testResponsesCompletedEventPreservesUsageAndOpaqueUnknownOutput() throws {
+        let output = #"[{"type":"reasoning","id":"r1","encrypted_content":"secret-opaque","summary":[]},{"type":"future_output","opaque":{"nested":[1,true,null]}},{"type":"message","content":[{"type":"output_text","text":"Hi","annotations":[]}]}]"#
+        let source = "event: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"output\":\(output),\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":70},\"output_tokens_details\":{\"reasoning_tokens\":15}}}}\n\n"
+        let response = try ProviderClient().decodeCompletion(Data(source.utf8), kind: .openAIResponses)
+        XCTAssertEqual(response.usage, TokenUsage(inputTokens: 100, outputTokens: 20, cachedInputTokens: 70, reasoningTokens: 15))
+        XCTAssertEqual(response.responsesOutput, try JSONDecoder().decode([JSONValue].self, from: Data(output.utf8)))
+        var assistant = ChatMessage(role: .assistant, content: response.text)
+        assistant.responsesOutput = response.responsesOutput
+        let request = try ProviderClient().completionRequest(provider: provider(), apiKey: "test", messages: [assistant], tools: [])
+        let input = try XCTUnwrap(try payload(request)["input"] as? [[String: Any]])
+        let replay = try JSONDecoder().decode([JSONValue].self, from: JSONSerialization.data(withJSONObject: input))
+        XCTAssertEqual(replay, response.responsesOutput, "Unknown output and encrypted reasoning must survive exact structural replay")
+    }
+
+    func testInterruptedStreamDoesNotReturnUsageOrPartialTools() {
+        let source = #"""
+        data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}
+
+        """#
+        XCTAssertThrowsError(try ProviderClient().decodeCompletion(Data(source.utf8), kind: .openAIChat))
+    }
+
     func testMultilineEventsAndRefusals() throws {
         let stream = "data: {\"choices\":\n" + "data: [{\"index\":0,\"delta\":{\"refusal\":\"Cannot help\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
         XCTAssertEqual(try ProviderClient().decodeCompletion(Data(stream.utf8), kind: .openAIChat).text, "Cannot help")

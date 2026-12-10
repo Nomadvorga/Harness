@@ -50,6 +50,7 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Harness uses the camera to capture a photo you choose to attach to a message.
         NSLocalNetworkUsageDescription: Harness connects to a model server you configure on your local network.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

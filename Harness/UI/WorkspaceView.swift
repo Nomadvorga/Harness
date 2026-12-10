@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 @MainActor
 struct WorkspaceView: View {
     @Bindable var store: AppStore
+    @Environment(\.workspaceAppearance) private var appearance
     @Environment(\.dismiss) private var dismiss
     @State private var section = WorkspaceSection.files
     @State private var importing = false
@@ -67,7 +68,7 @@ struct WorkspaceView: View {
         .sheet(isPresented: $showPublish) { GitHubPublishView(store: store) }
         .sheet(isPresented: $showSettings) { NavigationStack { SettingsView(store: store) } }
         .task { await store.refreshFiles() }
-        .tint(WorkspaceAppearance.accent)
+        .tint(appearance.accent)
     }
 
     private var localFiles: some View {
@@ -85,7 +86,7 @@ struct WorkspaceView: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: entry.isDirectory ? "folder.fill" : "doc.text")
-                                .foregroundStyle(entry.isDirectory ? WorkspaceAppearance.accent : Color.secondary)
+                                .foregroundStyle(entry.isDirectory ? appearance.accent : Color.secondary)
                                 .frame(width: 22)
                             Text(entry.path.split(separator: "/").last.map(String.init) ?? entry.path)
                                 .font(.subheadline.monospaced()).foregroundStyle(.primary).lineLimit(2)
@@ -254,6 +255,7 @@ private struct WorkspaceFileEditor: View {
 @MainActor
 private struct GitHubRepositoryBrowser: View {
     @Bindable var store: AppStore
+    @Environment(\.workspaceAppearance) private var appearance
     let repo: GitHubRepository
     @State private var path = ""
     @State private var ref = ""
@@ -290,7 +292,7 @@ private struct GitHubRepositoryBrowser: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: entry.isDirectory ? "folder.fill" : "doc.text")
-                                .foregroundStyle(entry.isDirectory ? WorkspaceAppearance.accent : Color.secondary)
+                                .foregroundStyle(entry.isDirectory ? appearance.accent : Color.secondary)
                             Text(entry.name).font(.subheadline.monospaced()).foregroundStyle(.primary)
                             Spacer()
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
@@ -387,6 +389,7 @@ private struct GitHubFilePreview: View {
 @MainActor
 private struct GitHubPublishView: View {
     @Bindable var store: AppStore
+    @Environment(\.workspaceAppearance) private var appearance
     @Environment(\.dismiss) private var dismiss
     @State private var selectedRepoID: Int?
     @State private var base = ""
@@ -406,7 +409,7 @@ private struct GitHubPublishView: View {
             Form {
                 if let publishedURL {
                     Section {
-                        Label("Pull request created", systemImage: "checkmark.circle.fill").foregroundStyle(WorkspaceAppearance.accent)
+                        Label("Pull request created", systemImage: "checkmark.circle.fill").foregroundStyle(appearance.accent)
                         Link("Open pull request", destination: publishedURL)
                         ShareLink(item: publishedURL)
                     }

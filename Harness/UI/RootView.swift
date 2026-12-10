@@ -1,4 +1,7 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
+import UIKit
 import HarnessCore
 
 @MainActor
@@ -11,6 +14,14 @@ struct RootView: View {
     @State private var showChanges = false
     @State private var showModelPicker = false
     @State private var draft = ""
+    @State private var showPhotoPicker = false
+    @State private var showCamera = false
+    @State private var showFileImporter = false
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var importingAttachments = false
+    @State private var threadSearch = ""
+    @State private var attachmentConversationID: UUID?
+    @Environment(\.workspaceAppearance) private var appearance
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -33,11 +44,56 @@ struct RootView: View {
                     }
                 }
         }
-        .tint(WorkspaceAppearance.accent)
+        .tint(appearance.accent)
         .sheet(isPresented: $showSettings) { NavigationStack { SettingsView(store: store) } }
         .sheet(isPresented: $showWorkspace) { NavigationStack { WorkspaceView(store: store) } }
         .sheet(isPresented: $showChanges) { ChangeReviewView(changes: store.changes) }
         .sheet(isPresented: $showModelPicker) { ModelSelectionView(store: store) }
+        .sheet(item: $store.requestedPanel) { panel in ChatPanelView(store: store, panel: panel) }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotos, maxSelectionCount: max(1, MessageAttachment.maximumCount - store.draftAttachments.count), matching: .images)
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                importingAttachments = true
+                Task {
+                    defer { importingAttachments = false }
+                    for url in urls {
+                        guard attachmentConversationID == store.selectedConversationID else { break }
+                        do { store.addAttachment(try DraftAttachmentImporter.load(from: url)) }
+                        catch { store.errorMessage = error.localizedDescription }
+                    }
+                }
+            case .failure(let error): store.errorMessage = error.localizedDescription
+            }
+        }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraCaptureView(onCapture: { data in
+                showCamera = false
+                guard attachmentConversationID == store.selectedConversationID else { return }
+                do { store.addAttachment(try MessageAttachment(name: "Camera-\(UUID().uuidString.prefix(8)).jpg", mediaType: "image/jpeg", data: data)) }
+                catch { store.errorMessage = error.localizedDescription }
+            }, onCancel: { showCamera = false })
+        }
+        .onChange(of: selectedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            importingAttachments = true
+            let targetConversationID = attachmentConversationID
+            Task {
+                defer { selectedPhotos = []; importingAttachments = false }
+                for item in items {
+                    do {
+                        guard let data = try await item.loadTransferable(type: Data.self) else { continue }
+                        guard targetConversationID == store.selectedConversationID else { break }
+                        let jpeg = try ImageAttachmentPreparation.prepare(data)
+                        store.addAttachment(try MessageAttachment(name: "Photo-\(UUID().uuidString.prefix(8)).jpg", mediaType: "image/jpeg", data: jpeg))
+                    } catch { store.errorMessage = error.localizedDescription }
+                }
+            }
+        }
+        .onChange(of: store.requestModelPicker) { _, requested in
+            if requested { store.requestModelPicker = false; showModelPicker = true }
+        }
+        .task { await store.refreshCatalogs() }
         .alert("Something went wrong", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
             Button("OK", role: .cancel) { store.errorMessage = nil }
         } message: { Text(store.errorMessage ?? "") }
@@ -67,7 +123,7 @@ struct RootView: View {
                 .accessibilityIdentifier("sidebar-workspace")
             }
             Section("Threads") {
-                ForEach(store.conversations.sorted { $0.updatedAt > $1.updatedAt }) { conversation in
+                ForEach(store.conversations.filter { threadSearch.isEmpty || $0.title.localizedCaseInsensitiveContains(threadSearch) }.sorted { $0.updatedAt > $1.updatedAt }) { conversation in
                     Button {
                         store.selectConversation(conversation.id)
                         preferredCompactColumn = .detail
@@ -83,13 +139,13 @@ struct RootView: View {
                             }
                             Spacer(minLength: 0)
                             if store.selectedConversationID == conversation.id {
-                                Circle().fill(WorkspaceAppearance.accent).frame(width: 6, height: 6).padding(.top, 7)
+                                Circle().fill(appearance.accent).frame(width: 6, height: 6).padding(.top, 7)
                             }
                         }
                         .padding(.vertical, 5)
                         .foregroundStyle(.primary)
                     }
-                    .listRowBackground(store.selectedConversationID == conversation.id ? WorkspaceAppearance.accent.opacity(0.09) : Color.clear)
+                    .listRowBackground(store.selectedConversationID == conversation.id ? appearance.accent.opacity(0.09) : Color.clear)
                     .contextMenu {
                         Button("Delete thread", systemImage: "trash", role: .destructive) { store.deleteConversation(conversation.id) }
                     }
@@ -110,6 +166,7 @@ struct RootView: View {
         }
         .listStyle(.sidebar)
         .navigationTitle("Harness")
+        .searchable(text: $threadSearch, prompt: "Search threads")
     }
 
     private var transcript: some View {
@@ -136,7 +193,7 @@ struct RootView: View {
                                 Image(systemName: "chevron.right").font(.caption)
                             }
                             .padding(16)
-                            .background(WorkspaceAppearance.surface, in: RoundedRectangle(cornerRadius: 16))
+                            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16))
                         }
                         .buttonStyle(.plain)
                     }
@@ -154,16 +211,17 @@ struct RootView: View {
             }
             .onChange(of: store.selectedConversationID) { _, _ in
                 draft = ""
+                store.draftAttachments = []
                 proxy.scrollTo("transcript-bottom", anchor: .bottom)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         }
-        .background(WorkspaceAppearance.canvas)
+        .background(appearance.canvas)
     }
 
     private var emptyThread: some View {
         VStack(alignment: .leading, spacing: 22) {
-            Image(systemName: "asterisk").font(.system(size: 38, weight: .medium)).foregroundStyle(WorkspaceAppearance.accent)
+            Image(systemName: "asterisk").font(.system(size: 38, weight: .medium)).foregroundStyle(appearance.accent)
             VStack(alignment: .leading, spacing: 9) {
                 Text("What are we building?").font(.largeTitle.bold())
                 Text("Ask a question, explore a repository, or work on files with your agent.")
@@ -191,112 +249,176 @@ struct RootView: View {
                 Image(systemName: "arrow.up.left").font(.caption).foregroundStyle(.tertiary)
             }
             .padding(16)
-            .background(WorkspaceAppearance.surface, in: RoundedRectangle(cornerRadius: 16))
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16))
         }.buttonStyle(.plain)
     }
 
     private var composer: some View {
         VStack(spacing: 9) {
-            if store.isRunning || !store.status.isEmpty {
-                HStack(spacing: 7) {
-                    if store.isRunning { ProgressView().controlSize(.mini) }
-                    Text(store.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    Spacer()
-                    if store.canRetryMessage {
-                        Button("Retry", systemImage: "arrow.clockwise") { store.retryLastMessage() }
-                            .font(.caption)
-                            .accessibilityLabel("Retry unanswered message")
-                    }
-                }.padding(.horizontal, 6)
+            statusStrip
+            if !store.draftAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(store.draftAttachments) { attachment in
+                            AttachmentPreviewView(attachment: attachment, onRemove: { store.removeAttachment(attachment.id) })
+                        }
+                    }.padding(.horizontal, 4)
+                }
             }
-            VStack(alignment: .leading, spacing: 12) {
-                TextField(store.mode == .agent ? "Ask the agent to build something…" : "Ask anything…", text: $draft, axis: .vertical)
+            if draft.hasPrefix("/") { commandSuggestions }
+            HStack(alignment: .bottom, spacing: 10) {
+                attachmentMenu
+                TextField("Message or /command…", text: $draft, axis: .vertical)
                     .lineLimit(1...7)
                     .focused($composerFocused)
                     .font(.body)
-                    .padding(.horizontal, 3)
+                    .padding(.vertical, 9)
                     .accessibilityLabel("Message")
-                HStack(spacing: 6) {
-                    Menu {
-                        Picker("HTTP User-Agent", selection: Binding(
-                            get: { store.selectedUserAgentPreset },
-                            set: { store.setSelectedUserAgentPreset($0) }
-                        )) {
-                            ForEach(HTTPUserAgentPreset.allCases) { preset in
-                                Text(preset.title).tag(preset)
-                            }
-                        }
-                        Button("Edit header in Settings", systemImage: "gearshape") { showSettings = true }
-                    } label: {
-                        Text("UA · \(store.selectedUserAgentPreset.title)").lineLimit(1)
-                    }
-                    .disabled(store.selectedProvider == nil || store.isRunning)
-                    Menu {
-                        Picker("Provider", selection: $store.selectedProviderID) {
-                            Text("Choose provider").tag(nil as UUID?)
-                            ForEach(store.providers) { Text($0.name).tag(Optional($0.id)) }
-                        }
-                        Button("Manage providers", systemImage: "gearshape") { showSettings = true }
-                    } label: {
-                        Label(store.selectedProvider?.name ?? "Provider", systemImage: "server.rack")
-                            .lineLimit(1)
-                    }
-                    .disabled(store.isRunning)
-                    Button { showModelPicker = true } label: {
-                        HStack(spacing: 4) {
-                            Text(store.selectedProvider?.model ?? "Model").lineLimit(1)
-                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-                        }
-                    }.disabled(store.selectedProvider == nil || store.isRunning)
-                    Spacer(minLength: 0)
-                    Menu {
-                        Picker("Mode", selection: $store.mode) {
-                            ForEach(AgentMode.allCases) { Text($0.title).tag($0) }
-                        }
-                    } label: {
-                        Label(store.mode.title, systemImage: store.mode == .agent ? "sparkles" : "bubble.left")
-                            .labelStyle(.titleOnly)
-                    }.disabled(store.isRunning)
-                    Button {
-                        if store.isRunning { store.stop() }
-                        else { sendDraft() }
-                    } label: {
-                        Image(systemName: store.isRunning ? "stop.fill" : "arrow.up")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(store.isRunning ? Color.primary : WorkspaceAppearance.accent, in: Circle())
-                    }
-                    .disabled(!store.isRunning && (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.selectedProvider == nil))
-                    .accessibilityLabel(store.isRunning ? "Stop agent" : "Send message")
+                Button {
+                    if store.isRunning { store.stop() }
+                    else { sendDraft() }
+                } label: {
+                    Image(systemName: store.isRunning ? "stop.fill" : "arrow.up")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(store.isRunning ? Color.secondary : appearance.accent, in: Circle())
                 }
-                .font(.caption.weight(.medium))
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .disabled(!store.isRunning && (importingAttachments || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.draftAttachments.isEmpty)))
+                .accessibilityLabel(store.isRunning ? "Stop agent" : "Send message")
             }
-            .padding(16)
+            .padding(10)
             .workspaceGlass()
-            Text(store.mode == .agent ? "Agent can read and edit workspace files." : "Ask mode explores your question without editing files.")
-                .font(.caption2).foregroundStyle(.tertiary)
+            HStack(spacing: 8) {
+                Menu {
+                    Picker("Provider", selection: $store.selectedProviderID) {
+                        ForEach(store.providers) { Text($0.name).tag(Optional($0.id)) }
+                    }
+                    Button("Manage providers", systemImage: "gearshape") { showSettings = true }
+                } label: {
+                    Text(store.selectedProvider?.name ?? "Connect provider").lineLimit(1)
+                }.disabled(store.isRunning)
+                Text("·").foregroundStyle(.tertiary)
+                Button { showModelPicker = true } label: {
+                    HStack(spacing: 4) {
+                        Text(store.selectedProvider?.model ?? "Model").lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                    }
+                }.disabled(store.selectedProvider == nil || store.isRunning)
+                Spacer(minLength: 0)
+                if importingAttachments { ProgressView().controlSize(.mini) }
+                Button { store.requestedPanel = .commands } label: { Image(systemName: "command") }
+                    .accessibilityLabel("Chat commands")
+                Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                    .accessibilityLabel("Settings")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+            .padding(.horizontal, 8)
         }
         .frame(maxWidth: 800)
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity)
+        .background(.ultraThinMaterial)
+    }
+
+    private var statusStrip: some View {
+        HStack(spacing: 8) {
+            if store.isRunning { ProgressView().controlSize(.mini) }
+            Text(store.status).lineLimit(1).truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if store.canRetryMessage {
+                Button { store.retryLastMessage() } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("Retry unanswered message")
+            }
+            Button { store.requestedPanel = .usage } label: {
+                Text(store.costSummary).lineLimit(1).minimumScaleFactor(0.8)
+            }.accessibilityLabel("Usage and cost: \(store.costSummary), \(store.tokenSummary) tokens")
+            Button { store.requestedPanel = .context } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chart.pie")
+                    Text("~\(UsageFormatting.tokens(store.contextTokenCount)) · \(store.contextPercent)%").lineLimit(1)
+                }
+            }.accessibilityLabel("Estimated context: \(store.contextTokenCount) tokens, \(store.contextPercent) percent")
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.secondary)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 6)
+    }
+
+    private var attachmentMenu: some View {
+        Menu {
+            Section("Attach") {
+                Button("Photos", systemImage: "photo.on.rectangle") { attachmentConversationID = store.selectedConversationID; showPhotoPicker = true }
+                Button("Camera", systemImage: "camera") { attachmentConversationID = store.selectedConversationID; showCamera = true }
+                Button("Files", systemImage: "doc.badge.plus") { attachmentConversationID = store.selectedConversationID; showFileImporter = true }
+            }
+            .disabled(store.isRunning || importingAttachments || store.draftAttachments.count >= MessageAttachment.maximumCount)
+            Section("Workspace") {
+                Button("Tools", systemImage: "wrench.and.screwdriver") { store.requestedPanel = .tools }
+                Button("Skills", systemImage: "sparkles") { store.requestedPanel = .skills }
+                Button("Subagents", systemImage: "person.2") { store.requestedPanel = .agents }
+                Button("Commands", systemImage: "command") { store.requestedPanel = .commands }
+                Button("Files and GitHub", systemImage: "folder") { showWorkspace = true }
+                Button("Review changes", systemImage: "doc.text.magnifyingglass") { showChanges = true }
+            }
+            Section("Session") {
+                Button("Usage and cost", systemImage: "dollarsign.circle") { store.requestedPanel = .usage }
+                Button("Context and compaction", systemImage: "chart.pie") { store.requestedPanel = .context }
+                Button("Appearance", systemImage: "paintpalette") { showSettings = true }
+            }
+        } label: {
+            Image(systemName: "plus").font(.title3.weight(.medium)).frame(width: 40, height: 40)
+                .background(appearance.surface, in: Circle())
+        }
+        .accessibilityLabel("Attachments, tools, skills and subagents")
+        .accessibilityIdentifier("composer-plus")
+    }
+
+    private var commandSuggestions: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(ChatCommandCatalog.completions(for: draft).prefix(5))) { command in
+                Button {
+                    draft = command.name + (command.argumentHint.isEmpty ? "" : " ")
+                    composerFocused = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Text(command.name).font(.caption.monospaced().weight(.semibold))
+                        Text(command.description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.left").font(.caption2)
+                    }.padding(.horizontal, 12).padding(.vertical, 9)
+                }.buttonStyle(.plain)
+            }
+            ForEach(store.workspaceCommands.filter { ("/" + $0.name).hasPrefix(draft.lowercased()) }.prefix(3)) { command in
+                Button { draft = "/" + command.name + " "; composerFocused = true } label: {
+                    HStack {
+                        Text("/" + command.name).font(.caption.monospaced())
+                        Text(command.description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer()
+                    }.padding(10)
+                }.buttonStyle(.plain)
+            }
+        }
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func sendDraft() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, store.selectedProvider != nil, !store.isRunning else { return }
-        draft = ""
-        composerFocused = false
-        store.send(text)
+        guard !importingAttachments else { return }
+        if store.send(draft) {
+            draft = ""
+            composerFocused = false
+        }
     }
 }
 
 private struct TranscriptMessageView: View {
     let message: ChatMessage
+    @Environment(\.workspaceAppearance) private var appearance
 
     var body: some View {
         if message.role == .tool {
@@ -310,7 +432,7 @@ private struct TranscriptMessageView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 7) {
                     Image(systemName: message.role == .user ? "person.crop.circle" : "asterisk")
-                        .foregroundStyle(message.role == .user ? Color.secondary : WorkspaceAppearance.accent)
+                        .foregroundStyle(message.role == .user ? Color.secondary : appearance.accent)
                     Text(message.role == .user ? "You" : message.role == .system ? "System" : "Harness")
                         .font(.caption.weight(.semibold))
                     Spacer()
@@ -321,6 +443,15 @@ private struct TranscriptMessageView: View {
                         .font(.body).lineSpacing(5).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                if let attachments = message.attachments, !attachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(attachments) { attachment in
+                                AttachmentPreviewView(attachment: attachment)
+                            }
+                        }
+                    }
+                }
                 ForEach(message.toolCalls) { tool in
                     DisclosureGroup {
                         Text(tool.arguments).font(.caption.monospaced()).textSelection(.enabled).padding(.top, 6)
@@ -330,7 +461,7 @@ private struct TranscriptMessageView: View {
                 }
             }
             .padding(message.role == .user ? 16 : 0)
-            .background(message.role == .user ? WorkspaceAppearance.surface : Color.clear, in: RoundedRectangle(cornerRadius: 18))
+            .background(message.role == .user ? appearance.surface : Color.clear, in: RoundedRectangle(cornerRadius: 18))
         }
     }
 }
@@ -414,10 +545,8 @@ private struct ModelSelectionView: View {
     }
 
     private func select(_ model: String) {
-        guard var provider = store.selectedProvider else { return }
-        provider.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !provider.model.isEmpty else { return }
-        store.saveProvider(provider, apiKey: store.providerAPIKey(provider.id))
+        guard !store.isRunning else { return }
+        store.setModel(model)
         dismiss()
     }
 
