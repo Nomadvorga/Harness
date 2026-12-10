@@ -106,6 +106,28 @@ final class ProviderClientTests: XCTestCase {
         XCTAssertEqual(request.url?.path, "/proxy/v1/chat/completions")
     }
 
+    func testRequestsUseSelectedUserAgentPresetsAndCustomValue() throws {
+        for preset in HTTPUserAgentPreset.allCases where preset != .custom {
+            var config = provider(.openAIChat)
+            config.userAgent = preset.headerValue
+            let request = try ProviderClient().completionRequest(provider: config, apiKey: "test", messages: [], tools: [])
+            XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), preset.headerValue)
+        }
+        var custom = provider(.anthropic)
+        custom.userAgent = "MyClient/2.1 (iOS)"
+        let request = try ProviderClient().completionRequest(provider: custom, apiKey: "test", messages: [], tools: [])
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "MyClient/2.1 (iOS)")
+    }
+
+    func testRequestsRejectInvalidUserAgentValues() {
+        let client = ProviderClient()
+        var config = provider(.openAIChat)
+        config.userAgent = "bad\r\nInjected: yes"
+        XCTAssertThrowsError(try client.completionRequest(provider: config, apiKey: "test", messages: [], tools: []))
+        config.userAgent = String(repeating: "x", count: 257)
+        XCTAssertThrowsError(try client.completionRequest(provider: config, apiKey: "test", messages: [], tools: []))
+    }
+
     func testConfigurationValidation() {
         let client = ProviderClient()
         XCTAssertThrowsError(try client.completionRequest(provider: provider(.openAIChat, base: "file:///tmp/key"), apiKey: "test", messages: [], tools: []))
@@ -153,6 +175,13 @@ final class ProviderClientTests: XCTestCase {
         return ProviderClient(session: URLSession(configuration: configuration))
     }
 
+    func testModelListingSendsSelectedUserAgent() async throws {
+        var config = provider(.openAIResponses, base: "https://ua-models.invalid/v1")
+        config.userAgent = "opencode"
+        _ = try await mockClient().models(provider: config, apiKey: "test")
+        XCTAssertEqual(UserAgentRecorder.shared.value(forHost: "ua-models.invalid"), "opencode")
+    }
+
     func testHTTPErrorIncludesStatusAndRequestIDAndRedactsKey() async throws {
         do {
             _ = try await mockClient().complete(provider: provider(.openAIChat, base: "https://error.invalid/v1"), apiKey: "secret-test-key", messages: [ChatMessage(role: .user, content: "Hi")], tools: [])
@@ -184,6 +213,22 @@ final class ProviderClientTests: XCTestCase {
     }
 }
 
+private final class UserAgentRecorder: @unchecked Sendable {
+    static let shared = UserAgentRecorder()
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+
+    func record(host: String, value: String?) {
+        lock.lock(); defer { lock.unlock() }
+        values[host] = value
+    }
+
+    func value(forHost host: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return values[host]
+    }
+}
+
 /// Immutable URL-based fixtures allow independent tests to share this protocol safely.
 private final class ProviderFixtureProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -194,6 +239,7 @@ private final class ProviderFixtureProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
+        UserAgentRecorder.shared.record(host: url.host ?? "", value: request.value(forHTTPHeaderField: "User-Agent"))
         let status: Int
         let json: String
         if url.host == "error.invalid" {

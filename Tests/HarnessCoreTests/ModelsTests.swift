@@ -32,6 +32,38 @@ final class ModelsTests: XCTestCase {
         XCTAssertNil(object["apiKey"], "Credentials must remain outside persisted provider configuration")
     }
 
+    func testLegacyProviderWithoutUserAgentUsesHarnessDefault() throws {
+        let json = #"{"id":"7B9E7D40-DA61-4C3F-9F0F-414EA66B0D3D","name":"Local","kind":"ollama","baseURL":"http://model.local:11434","model":"qwen3","requiresAPIKey":false,"reasoningEffort":"medium"}"#
+        let provider = try JSONDecoder().decode(ProviderConfig.self, from: Data(json.utf8))
+        XCTAssertNil(provider.userAgent)
+        XCTAssertEqual(provider.userAgentPreset, .deepSeekHarness)
+        XCTAssertEqual(provider.effectiveUserAgent, "DeepSeek-Harness")
+        XCTAssertTrue(provider.hasValidUserAgent)
+    }
+
+    func testUserAgentPresetAndCustomValueRoundTrip() throws {
+        for preset in HTTPUserAgentPreset.allCases where preset != .custom {
+            let provider = ProviderConfig(name: "Test", kind: .openAIChat, baseURL: "https://example.invalid/v1", model: "test", userAgent: preset.headerValue)
+            XCTAssertEqual(provider.userAgentPreset, preset)
+            XCTAssertEqual(provider.effectiveUserAgent, preset.headerValue)
+        }
+        let custom = ProviderConfig(name: "Test", kind: .openAIChat, baseURL: "https://example.invalid/v1", model: "test", userAgent: "MyClient/2.1")
+        let restored = try JSONDecoder().decode(ProviderConfig.self, from: JSONEncoder().encode(custom))
+        XCTAssertEqual(restored, custom)
+        XCTAssertEqual(restored.userAgentPreset, .custom)
+    }
+
+    func testUserAgentValidationRejectsEmptyControlAndOversizedValues() {
+        let base = ProviderConfig(name: "Test", kind: .openAIChat, baseURL: "https://example.invalid/v1", model: "test")
+        var custom = base
+        custom.userAgent = ""
+        XCTAssertFalse(custom.hasValidUserAgent)
+        custom.userAgent = "bad\r\nInjected: yes"
+        XCTAssertFalse(custom.hasValidUserAgent)
+        custom.userAgent = String(repeating: "a", count: 257)
+        XCTAssertFalse(custom.hasValidUserAgent)
+    }
+
     func testConversationRoundTripPreservesToolTranscriptAndWorkspace() throws {
         var conversation = Conversation()
         let call = ToolCall(id: "call_1", name: "read_file", arguments: #"{"path":"README.md"}"#)

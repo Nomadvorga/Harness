@@ -207,6 +207,20 @@ struct RootView: View {
                     .accessibilityLabel("Message")
                 HStack(spacing: 6) {
                     Menu {
+                        Picker("HTTP User-Agent", selection: Binding(
+                            get: { store.selectedUserAgentPreset },
+                            set: { store.setSelectedUserAgentPreset($0) }
+                        )) {
+                            ForEach(HTTPUserAgentPreset.allCases) { preset in
+                                Text(preset.title).tag(preset)
+                            }
+                        }
+                        Button("Edit header in Settings", systemImage: "gearshape") { showSettings = true }
+                    } label: {
+                        Text("UA · \(store.selectedUserAgentPreset.title)").lineLimit(1)
+                    }
+                    .disabled(store.selectedProvider == nil || store.isRunning)
+                    Menu {
                         Picker("Provider", selection: $store.selectedProviderID) {
                             Text("Choose provider").tag(nil as UUID?)
                             ForEach(store.providers) { Text($0.name).tag(Optional($0.id)) }

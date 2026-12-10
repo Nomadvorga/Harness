@@ -36,6 +36,19 @@ final class AppStore {
     var selectedProvider: ProviderConfig? {
         providers.first(where: { $0.id == selectedProviderID }) ?? providers.first
     }
+    var selectedUserAgentPreset: HTTPUserAgentPreset {
+        selectedProvider?.userAgentPreset ?? .deepSeekHarness
+    }
+    func setSelectedUserAgentPreset(_ preset: HTTPUserAgentPreset) {
+        guard let provider = selectedProvider,
+              let index = providers.firstIndex(where: { $0.id == provider.id }) else { return }
+        if let value = preset.headerValue {
+            providers[index].userAgent = value
+        } else if providers[index].userAgentPreset != .custom {
+            providers[index].userAgent = ""
+        }
+        persist()
+    }
 
     init() {
         let fm = FileManager.default

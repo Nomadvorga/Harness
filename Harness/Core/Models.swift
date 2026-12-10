@@ -36,6 +36,41 @@ public enum JSONValue: Codable, Equatable, Sendable {
     }
 }
 
+public enum HTTPUserAgentPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case deepSeekHarness = "deepseek_harness"
+    case openCode = "opencode"
+    case codexCLI = "codex_cli"
+    case claudeCode = "claude_code"
+    case custom
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .deepSeekHarness: return "DeepSeek Harness"
+        case .openCode: return "OpenCode"
+        case .codexCLI: return "Codex CLI"
+        case .claudeCode: return "Claude Code"
+        case .custom: return "Custom…"
+        }
+    }
+
+    public var headerValue: String? {
+        switch self {
+        case .deepSeekHarness: return "DeepSeek-Harness"
+        case .openCode: return "opencode"
+        case .codexCLI: return "codex-cli"
+        case .claudeCode: return "claude-code"
+        case .custom: return nil
+        }
+    }
+
+    public static func matching(_ value: String?) -> HTTPUserAgentPreset {
+        guard let value = value else { return .deepSeekHarness }
+        return allCases.first { $0.headerValue == value } ?? .custom
+    }
+}
+
 public enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case openAIChat, openAIResponses, anthropic, ollama
     public var id: String { rawValue }
@@ -56,8 +91,17 @@ public struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
     public var model: String
     public var requiresAPIKey = true
     public var reasoningEffort = "medium"
-    public init(id: UUID = UUID(), name: String, kind: ProviderKind, baseURL: String, model: String, requiresAPIKey: Bool = true, reasoningEffort: String = "medium") {
-        self.id = id; self.name = name; self.kind = kind; self.baseURL = baseURL; self.model = model; self.requiresAPIKey = requiresAPIKey; self.reasoningEffort = reasoningEffort
+    /// Optional User-Agent override. Nil keeps the Harness default and decodes older saved providers.
+    public var userAgent: String? = nil
+    public var userAgentPreset: HTTPUserAgentPreset { HTTPUserAgentPreset.matching(userAgent) }
+    public var effectiveUserAgent: String { userAgent ?? "DeepSeek-Harness" }
+    public var hasValidUserAgent: Bool {
+        let value = effectiveUserAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !value.isEmpty && value.utf8.count <= 256 && value.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
+    public init(id: UUID = UUID(), name: String, kind: ProviderKind, baseURL: String, model: String, requiresAPIKey: Bool = true, reasoningEffort: String = "medium", userAgent: String? = nil) {
+        self.id = id; self.name = name; self.kind = kind; self.baseURL = baseURL; self.model = model; self.requiresAPIKey = requiresAPIKey; self.reasoningEffort = reasoningEffort; self.userAgent = userAgent
     }
 }
 public enum MessageRole: String, Codable, Sendable { case system, user, assistant, tool }
