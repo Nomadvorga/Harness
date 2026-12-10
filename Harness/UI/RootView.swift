@@ -59,7 +59,12 @@ struct RootView: View {
                     Label("New thread", systemImage: "square.and.pencil")
                         .font(.body.weight(.medium))
                 }
-                Button { showWorkspace = true } label: { Label("Workspace", systemImage: "folder") }
+                NavigationLink {
+                    WorkspaceView(store: store)
+                } label: {
+                    Label("Workspace", systemImage: "folder")
+                }
+                .accessibilityIdentifier("sidebar-workspace")
             }
             Section("Threads") {
                 ForEach(store.conversations.sorted { $0.updatedAt > $1.updatedAt }) { conversation in
